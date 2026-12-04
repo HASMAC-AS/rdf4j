@@ -49,6 +49,7 @@ public class LmdbNativeLegacyLanguageTagStoreTest {
 
 	private static final String EX = "urn:legacy:";
 	private static final String NATIVE_FLAG = "rdf4j.lmdb.nativeQueryEngine.enabled";
+	private static final String LANG_TAG_CASE = "org.eclipse.rdf4j.query.langTagCase";
 
 	@TempDir
 	File dataDir;
@@ -161,6 +162,32 @@ public class LmdbNativeLegacyLanguageTagStoreTest {
 		String query = "PREFIX ex: <" + EX + ">\n"
 				+ "SELECT ?label (LANG(?label) AS ?tag) WHERE { ?s ex:label ?label }";
 		assertAll(() -> assertLangProjection(query, false), () -> assertLangProjection(query, true));
+	}
+
+	@Test
+	public void langPreservesBothLegacySpellings() {
+		String query = "PREFIX ex: <" + EX + ">\n"
+				+ "SELECT ?label (LANG(?label) AS ?tag) WHERE { ?s ex:label ?label }";
+		String previous = System.setProperty(LANG_TAG_CASE, "PRESERVE");
+		try {
+			assertAll(() -> assertPreservedLangProjection(query, false),
+					() -> assertPreservedLangProjection(query, true));
+		} finally {
+			if (previous == null) {
+				System.clearProperty(LANG_TAG_CASE);
+			} else {
+				System.setProperty(LANG_TAG_CASE, previous);
+			}
+		}
+	}
+
+	private void assertPreservedLangProjection(String query, boolean nativeEnabled) {
+		List<BindingSet> results = rows(query, nativeEnabled);
+		assertThat(results)
+				.extracting(row -> ((Literal) row.getValue("label")).getLanguage().orElseThrow())
+				.containsExactlyInAnyOrder("en", "EN");
+		assertThat(results).allSatisfy(row -> assertThat(row.getValue("tag").stringValue())
+				.isEqualTo(((Literal) row.getValue("label")).getLanguage().orElseThrow()));
 	}
 
 	private void assertLangProjection(String query, boolean nativeEnabled) {

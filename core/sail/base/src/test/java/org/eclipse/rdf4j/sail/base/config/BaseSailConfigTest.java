@@ -44,10 +44,10 @@ public class BaseSailConfigTest {
 		var config = new BaseSailConfig("stub") {
 		};
 		var input = bnode();
-		var graph = new ModelBuilder().add(input, predicate, literal("BCP47")).build();
+		var graph = new ModelBuilder().add(input, predicate, literal("PRESERVE")).build();
 		config.parse(graph, input);
 		var exported = new LinkedHashModel();
-		assertThat(exported.contains(config.export(exported), predicate, literal("BCP47"))).isTrue();
+		assertThat(exported.contains(config.export(exported), predicate, literal("PRESERVE"))).isTrue();
 		graph.remove(input, predicate, null);
 		graph.add(input, predicate, literal("unknown"));
 		assertThatExceptionOfType(SailConfigException.class).isThrownBy(() -> config.parse(graph, input));

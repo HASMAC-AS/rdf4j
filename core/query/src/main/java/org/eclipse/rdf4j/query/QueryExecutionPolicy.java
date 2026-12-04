@@ -24,8 +24,8 @@ public final class QueryExecutionPolicy {
 
 	/**
 	 * System property that overrides the configured {@link LangTagCase} of every repository in this JVM. Accepts
-	 * {@code LOWERCASE} or {@code BCP47}, ignoring case. Set it at JVM startup: queries that are already prepared keep
-	 * the spelling they were prepared with.
+	 * {@code LOWERCASE}, {@code BCP47}, or {@code PRESERVE}, ignoring case. Set it at JVM startup: queries that are
+	 * already prepared keep the spelling they were prepared with.
 	 */
 	public static final String LANG_TAG_CASE_PROPERTY = "org.eclipse.rdf4j.query.langTagCase";
 
@@ -38,11 +38,17 @@ public final class QueryExecutionPolicy {
 		/** Lowercase every subtag, e.g. {@code zh-hans} and {@code fr-ca}. */
 		LOWERCASE,
 		/** Use the BCP 47 capitalization conventions, e.g. {@code zh-Hans} and {@code fr-CA}. */
-		BCP47;
+		BCP47,
+		/** Return the language tag as exposed by the input literal, without changing its spelling. */
+		PRESERVE;
 
 		/** Formats the language tag or the empty string returned for an untagged literal. */
 		public String format(String tag) {
-			return this == BCP47 ? Literals.normalizeLanguageTagCase(tag) : tag.toLowerCase(Locale.ROOT);
+			return switch (this) {
+			case LOWERCASE -> tag.toLowerCase(Locale.ROOT);
+			case BCP47 -> Literals.normalizeLanguageTagCase(tag);
+			case PRESERVE -> tag;
+			};
 		}
 
 		/** The casing selected by {@link #LANG_TAG_CASE_PROPERTY}, or {@code null} when the property is not set. */
@@ -57,7 +63,7 @@ public final class QueryExecutionPolicy {
 				}
 			}
 			throw new IllegalArgumentException("System property " + LANG_TAG_CASE_PROPERTY
-					+ " must be LOWERCASE or BCP47, but was '" + value + "'");
+					+ " must be LOWERCASE, BCP47, or PRESERVE, but was '" + value + "'");
 		}
 	}
 

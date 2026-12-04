@@ -85,8 +85,8 @@ import org.eclipse.rdf4j.sail.helpers.SlowQuerySupport;
 								"http://www.openrdf.org/config/sail/base#graphRestrictionMode" }
 )
 @ConfigProperty(
-		predicate = "tag:rdf4j.org,2023:config/sail.langTagCase", description = "Spelling returned by SPARQL LANG. LOWERCASE (default) returns fr-ca and zh-hans. BCP47 returns fr-CA and zh-Hans. The system property org.eclipse.rdf4j.query.langTagCase overrides this setting for every repository.", examples = {
-				"\"LOWERCASE\"", "\"BCP47\"" }
+		predicate = "tag:rdf4j.org,2023:config/sail.langTagCase", description = "Spelling returned by SPARQL LANG. LOWERCASE (default) returns fr-ca and zh-hans. BCP47 returns fr-CA and zh-Hans. PRESERVE returns the input literal's tag unchanged. The system property org.eclipse.rdf4j.query.langTagCase overrides this setting for every repository.", examples = {
+				"\"LOWERCASE\"", "\"BCP47\"", "\"PRESERVE\"" }
 )
 public abstract class BaseSailConfig extends AbstractSailImplConfig {
 

@@ -64,6 +64,11 @@ class QueryExecutionPolicyTest {
 			assertSame(LangTagCase.BCP47, QueryExecutionPolicy.EXPERIMENTAL.langTagCase());
 		});
 		withLangTagCaseProperty(" lowercase ", () -> assertSame(LangTagCase.LOWERCASE, bcp47.langTagCase()));
+		withLangTagCaseProperty(" preserve ", () -> {
+			assertSame(LangTagCase.PRESERVE, bcp47.langTagCase());
+			assertEquals("zH-hANS", bcp47.langTagCase().format("zH-hANS"));
+			assertEquals("", bcp47.langTagCase().format(""));
+		});
 		withLangTagCaseProperty("", () -> assertSame(LangTagCase.BCP47, bcp47.langTagCase()));
 		// the override is not stored in the policy
 		assertSame(LangTagCase.LOWERCASE, QueryExecutionPolicy.DEFAULT.langTagCase());
