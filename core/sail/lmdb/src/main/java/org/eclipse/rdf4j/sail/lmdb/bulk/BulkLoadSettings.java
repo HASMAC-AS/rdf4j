@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
  * @param valueHashCache          whether hashes.dat is populated
  * @param partitionCount          number of value partitions the staged files are laid out for
  * @param parserMode              parser selection used for staging
+ * @param verifyUriSyntax         Rio URI syntax override, or null to use the Rio setting
  * @param memoryBudgetBytes       working-memory budget
  * @param maxOpenFiles            staging and merge file limit
  * @param workers                 parallel action workers
@@ -47,7 +48,8 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 @Experimental
 public record BulkLoadSettings(String tripleIndexes, String tripleTermIndexes, boolean inlineLiterals,
 		boolean orderedNumericIds, boolean valueHashCache, int partitionCount, LmdbBulkLoader.ParserMode parserMode,
-		long memoryBudgetBytes, int maxOpenFiles, int workers, int queueBatches, int writeTransactionRecords,
+		Boolean verifyUriSyntax, long memoryBudgetBytes, int maxOpenFiles, int workers, int queueBatches,
+		int writeTransactionRecords,
 		long writeTransactionBytes, BulkCapacityPolicy valueCapacity, BulkCapacityPolicy tripleCapacity) {
 
 	/** Source-compatible constructor for callers predating final capacity policies. */
@@ -56,8 +58,18 @@ public record BulkLoadSettings(String tripleIndexes, String tripleTermIndexes, b
 			long memoryBudgetBytes, int maxOpenFiles, int workers, int queueBatches, int writeTransactionRecords,
 			long writeTransactionBytes) {
 		this(tripleIndexes, tripleTermIndexes, inlineLiterals, orderedNumericIds, valueHashCache, partitionCount,
-				parserMode, memoryBudgetBytes, maxOpenFiles, workers, queueBatches, writeTransactionRecords,
+				parserMode, null, memoryBudgetBytes, maxOpenFiles, workers, queueBatches, writeTransactionRecords,
 				writeTransactionBytes, BulkCapacityPolicy.defaultHeadroom(), BulkCapacityPolicy.defaultHeadroom());
+	}
+
+	/** Constructor for callers that do not override Rio URI syntax verification. */
+	public BulkLoadSettings(String tripleIndexes, String tripleTermIndexes, boolean inlineLiterals,
+			boolean orderedNumericIds, boolean valueHashCache, int partitionCount, LmdbBulkLoader.ParserMode parserMode,
+			long memoryBudgetBytes, int maxOpenFiles, int workers, int queueBatches, int writeTransactionRecords,
+			long writeTransactionBytes, BulkCapacityPolicy valueCapacity, BulkCapacityPolicy tripleCapacity) {
+		this(tripleIndexes, tripleTermIndexes, inlineLiterals, orderedNumericIds, valueHashCache, partitionCount,
+				parserMode, null, memoryBudgetBytes, maxOpenFiles, workers, queueBatches, writeTransactionRecords,
+				writeTransactionBytes, valueCapacity, tripleCapacity);
 	}
 
 	private static final String TRIPLE_INDEXES = "config.triple-indexes";
@@ -67,6 +79,7 @@ public record BulkLoadSettings(String tripleIndexes, String tripleTermIndexes, b
 	private static final String VALUE_HASH_CACHE = "config.value-hash-cache";
 	private static final String PARTITION_COUNT = "loader.partition-count";
 	private static final String PARSER_MODE = "loader.parser-mode";
+	private static final String VERIFY_URI_SYNTAX = "loader.verify-uri-syntax";
 	private static final String MEMORY_BUDGET_BYTES = "loader.memory-budget-bytes";
 	private static final String MAX_OPEN_FILES = "loader.max-open-files";
 	private static final String WORKERS = "loader.workers";
@@ -80,6 +93,7 @@ public record BulkLoadSettings(String tripleIndexes, String tripleTermIndexes, b
 		return new BulkLoadSettings(loader.config().getTripleIndexes(), loader.config().getTripleTermIndexes(),
 				loader.format().inlinesLiterals(), loader.format().usesOrderedNumericIds(),
 				loader.config().getValueHashCacheEnabled(), loader.partitionCount(), loader.parserMode(),
+				loader.verifyUriSyntax(),
 				loader.memoryBudgetBytes(), loader.maxOpenFiles(), loader.workers(), loader.queueBatches(),
 				loader.writeTransactionRecords(), loader.writeTransactionBytes(), loader.valueCapacity(),
 				loader.tripleCapacity());
@@ -95,6 +109,7 @@ public record BulkLoadSettings(String tripleIndexes, String tripleTermIndexes, b
 		}
 		return new BulkLoadSettings(requested.tripleIndexes, requested.tripleTermIndexes, requested.inlineLiterals,
 				requested.orderedNumericIds, requested.valueHashCache, requested.partitionCount, requested.parserMode,
+				requested.verifyUriSyntax == null ? recorded.verifyUriSyntax : requested.verifyUriSyntax,
 				requested.memoryBudgetBytes, requested.maxOpenFiles, requested.workers, requested.queueBatches,
 				requested.writeTransactionRecords, requested.writeTransactionBytes,
 				loader.requestedValueCapacity() == null ? recorded.valueCapacity : requested.valueCapacity,
@@ -109,6 +124,9 @@ public record BulkLoadSettings(String tripleIndexes, String tripleTermIndexes, b
 		state.setProperty(VALUE_HASH_CACHE, Boolean.toString(valueHashCache));
 		state.setProperty(PARTITION_COUNT, Integer.toString(partitionCount));
 		state.setProperty(PARSER_MODE, parserMode.name());
+		if (verifyUriSyntax != null) {
+			state.setProperty(VERIFY_URI_SYNTAX, verifyUriSyntax.toString());
+		}
 		state.setProperty(MEMORY_BUDGET_BYTES, Long.toString(memoryBudgetBytes));
 		state.setProperty(MAX_OPEN_FILES, Integer.toString(maxOpenFiles));
 		state.setProperty(WORKERS, Integer.toString(workers));
@@ -138,6 +156,7 @@ public record BulkLoadSettings(String tripleIndexes, String tripleTermIndexes, b
 				flag(state, INLINE_LITERALS), flag(state, ORDERED_NUMERIC_IDS), flag(state, VALUE_HASH_CACHE),
 				(int) number(state, PARTITION_COUNT, LmdbBulkLoader.DEFAULT_PARTITION_COUNT),
 				parserMode(state.getProperty(PARSER_MODE)),
+				state.containsKey(VERIFY_URI_SYNTAX) ? flag(state, VERIFY_URI_SYNTAX) : null,
 				number(state, MEMORY_BUDGET_BYTES, LmdbBulkLoader.defaultMemoryBudgetBytes()),
 				(int) number(state, MAX_OPEN_FILES, LmdbBulkLoader.DEFAULT_MAX_OPEN_FILES),
 				(int) number(state, WORKERS, LmdbBulkLoader.defaultWorkerCount()),

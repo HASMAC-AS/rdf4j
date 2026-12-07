@@ -108,6 +108,56 @@ class LmdbBulkLoadTest {
 	}
 
 	@Test
+	void canDisableRioUriSyntaxVerification() throws Exception {
+		Path input = temporaryDirectory.resolve("invalid-uri.ttl");
+		Files.writeString(input, "<http://example.org/has space> <urn:predicate> <urn:object> .\n");
+		for (boolean verify : List.of(true, false)) {
+			Path store = temporaryDirectory.resolve("verify-" + verify);
+			List<String> args = new ArrayList<>(List.of("--store", store.toString(), "--input", input.toString(),
+					"--partitions", "4", "--progress", "none"));
+			if (!verify) {
+				args.addAll(List.of("--verify-uri-syntax", "false"));
+			}
+			ByteArrayOutputStream standardOutput = new ByteArrayOutputStream();
+			ByteArrayOutputStream standardError = new ByteArrayOutputStream();
+			int exitCode = LmdbBulkLoad.run(args.toArray(String[]::new), new ByteArrayInputStream(new byte[0]),
+					new PrintStream(standardOutput), new PrintStream(standardError));
+			if (verify) {
+				assertThat(exitCode).isEqualTo(1);
+				assertThat(standardError.toString(StandardCharsets.UTF_8)).contains("unencoded space");
+			} else {
+				assertThat(exitCode).as(standardError.toString(StandardCharsets.UTF_8)).isZero();
+				assertThat(standardOutput.toString(StandardCharsets.UTF_8)).contains("stored=1");
+			}
+		}
+	}
+
+	@Test
+	void resumeRestagingUsesRecordedRioUriSyntaxOverride() throws Exception {
+		Path input = temporaryDirectory.resolve("invalid-uri.ttl");
+		Files.writeString(input, "<http://example.org/has space> <urn:predicate> <urn:object> .\n");
+		Path store = temporaryDirectory.resolve("resume-uri-store");
+		AtomicBoolean stagingStarted = new AtomicBoolean();
+		LmdbStoreConfig config = new LmdbStoreConfig();
+		LmdbBulkLoader interrupted = LmdbBulkLoader.builder(store, config)
+				.partitionCount(4)
+				.verifyUriSyntax(false)
+				.progressListener(snapshot -> {
+					if (snapshot.phase() == BulkLoadPhase.STAGE_INPUTS && !snapshot.phaseComplete()) {
+						stagingStarted.set(true);
+					}
+				})
+				.cancellationSignal(stagingStarted::get)
+				.build();
+		assertThatThrownBy(() -> interrupted.load(List.of(
+				new LmdbBulkLoader.PathInput(input, RDFFormat.TURTLE, "urn:test:base:"))))
+						.isInstanceOf(CancellationException.class);
+
+		assertThat(LmdbBulkLoader.builder(store, config).partitionCount(4).build().resume().storedStatements())
+				.isEqualTo(1);
+	}
+
+	@Test
 	void acceptsIndependentCapacityPoliciesAndExportsActualMaps() throws Exception {
 		Path input = temporaryDirectory.resolve("input.nt");
 		Files.writeString(input, "<urn:subject> <urn:predicate> <urn:object> .\n");

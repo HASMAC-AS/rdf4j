@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.rio.RDFHandlerException;
 import org.eclipse.rdf4j.rio.RDFParser;
 import org.eclipse.rdf4j.rio.Rio;
 import org.eclipse.rdf4j.rio.helpers.AbstractRDFHandler;
+import org.eclipse.rdf4j.rio.helpers.BasicParserSettings;
 import org.eclipse.rdf4j.sail.lmdb.LmdbNativeBulkStore;
 
 final class LmdbBulkLoaderEngine {
@@ -310,7 +311,17 @@ final class LmdbBulkLoaderEngine {
 			checkCancelled(loader);
 			return;
 		}
-		RDFParser parser = parser(loader, format);
+		RDFParser parser = Rio.createParser(format);
+		Boolean verifyUriSyntax = loader.verifyUriSyntax();
+		if (verifyUriSyntax == null) {
+			BulkLoadSettings recorded = workspace.recordedSettings();
+			if (recorded != null) {
+				verifyUriSyntax = recorded.verifyUriSyntax();
+			}
+		}
+		if (verifyUriSyntax != null) {
+			parser.set(BasicParserSettings.VERIFY_URI_SYNTAX, verifyUriSyntax);
+		}
 		parser.setRDFHandler(new AbstractRDFHandler() {
 			@Override
 			public void handleNamespace(String prefix, String uri) throws RDFHandlerException {
@@ -357,10 +368,6 @@ final class LmdbBulkLoaderEngine {
 		int second = buffered.read();
 		buffered.reset();
 		return first == 0x1f && second == 0x8b ? new GZIPInputStream(buffered, 64 * 1024) : buffered;
-	}
-
-	private static RDFParser parser(LmdbBulkLoader loader, RDFFormat format) throws IOException {
-		return Rio.createParser(format);
 	}
 
 	private static boolean useFastParser(LmdbBulkLoader loader, RDFFormat format) throws IOException {

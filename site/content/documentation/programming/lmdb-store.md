@@ -349,6 +349,11 @@ loading and the selected capacity reserve. Place the target directly in the serv
 complete directory to another repository manager while retaining its name. If you rename the repository directory,
 update its repository ID in `config.ttl` to match.
 
+Use `--verify-uri-syntax false` to tell Rio parsers to accept IRIs that fail the URI syntax check. This does not
+skip malformed RDF records or turn off other checks. It does not affect the fast N-Triples/N-Quads parser; to
+use this setting for those formats, also pass `--parser rio`. Without the flag, new loads keep Rio's normal
+settings. A resumed load that must re-read input reuses the recorded override unless you pass a new one.
+
 Choose value-store and triple-store capacity independently with `--value-capacity POLICY` and `--triple-capacity POLICY`.
 Interactive setup offers the same choices separately for each store: default headroom, a minimum size, or a factor.
 Press Enter to keep the default, or choose a minimum size such as `64MiB` or a total-count factor such as `2`, `3`, or `1.5`.

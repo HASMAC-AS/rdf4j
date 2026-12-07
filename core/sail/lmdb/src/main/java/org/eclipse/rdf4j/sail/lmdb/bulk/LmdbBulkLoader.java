@@ -60,6 +60,7 @@ public final class LmdbBulkLoader {
 	private final LmdbStoreConfig config;
 	private final LmdbStoreFormat format;
 	private final ParserMode parserMode;
+	private final Boolean verifyUriSyntax;
 	private final long memoryBudgetBytes;
 	private final int partitionCount;
 	private final int maxOpenFiles;
@@ -84,6 +85,7 @@ public final class LmdbBulkLoader {
 		config = builder.config;
 		format = LmdbStoreFormat.forNewStore(config);
 		parserMode = builder.parserMode;
+		verifyUriSyntax = builder.verifyUriSyntax;
 		memoryBudgetBytes = builder.memoryBudgetBytes;
 		partitionCount = builder.partitionCount;
 		maxOpenFiles = builder.maxOpenFiles;
@@ -201,6 +203,10 @@ public final class LmdbBulkLoader {
 
 	ParserMode parserMode() {
 		return parserMode;
+	}
+
+	Boolean verifyUriSyntax() {
+		return verifyUriSyntax;
 	}
 
 	long memoryBudgetBytes() {
@@ -326,6 +332,7 @@ public final class LmdbBulkLoader {
 		private final Path target;
 		private final LmdbStoreConfig config;
 		private ParserMode parserMode = ParserMode.AUTO;
+		private Boolean verifyUriSyntax;
 		private long memoryBudgetBytes = defaultMemoryBudgetBytes();
 		private int partitionCount = DEFAULT_PARTITION_COUNT;
 		private int maxOpenFiles = DEFAULT_MAX_OPEN_FILES;
@@ -353,6 +360,15 @@ public final class LmdbBulkLoader {
 
 		public Builder parserMode(ParserMode parserMode) {
 			this.parserMode = Objects.requireNonNull(parserMode, "parserMode");
+			return this;
+		}
+
+		/**
+		 * Overrides URI syntax verification for Rio parsers only. The fast parser and other checks are unchanged. When
+		 * unset, the recorded override on resume, or otherwise the Rio setting, applies.
+		 */
+		public Builder verifyUriSyntax(boolean verify) {
+			verifyUriSyntax = verify;
 			return this;
 		}
 
