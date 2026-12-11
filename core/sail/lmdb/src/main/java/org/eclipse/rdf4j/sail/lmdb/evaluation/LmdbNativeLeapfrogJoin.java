@@ -1976,7 +1976,8 @@ final class LmdbNativeLeapfrogJoin {
 				for (int w = 0; w < workers; w++) {
 					NativeLmdbQuerySource.ParallelSource workerSource = sources[w];
 					MaskedFilter[] ownFilters = workerFilters[w];
-					var replayContext = NativeExecutionContext.captureWorkerContext();
+					var replayContext = NativeExecutionContext.captureWorkerContext(reservation,
+							consumerRow.cancellation);
 					java.util.concurrent.Future<?> ignored = LmdbNativeParallelPipelines.pool()
 							.submit(() -> runWorker(plan, workerSource, ownFilters, entrySlots, firstSlot, candidates,
 									candidateMults, ranges, replayContext));
@@ -2037,6 +2038,7 @@ final class LmdbNativeLeapfrogJoin {
 					int rows = 0;
 					int[] range;
 					while ((range = ranges.poll()) != null && !cancelled.get()) {
+						LmdbNativeWorkScheduler.checkpoint();
 						for (int i = range[0]; i < range[1] && !cancelled.get(); i++) {
 							long candidate = candidates[i];
 							long candidateMultiplicity = candidateMults == null ? 1 : candidateMults[i];
@@ -2078,8 +2080,9 @@ final class LmdbNativeLeapfrogJoin {
 		}
 
 		private void publish(long[] page) throws InterruptedException {
+			LmdbNativeWorkScheduler.checkpoint();
 			while (!cancelled.get()) {
-				if (output.offer(page, 50, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+				if (NativeWorkerWaits.offer(output, page, 50, java.util.concurrent.TimeUnit.MILLISECONDS)) {
 					return;
 				}
 			}
@@ -2127,7 +2130,7 @@ final class LmdbNativeLeapfrogJoin {
 						return false;
 					}
 					try {
-						page = output.poll(2, java.util.concurrent.TimeUnit.MILLISECONDS);
+						page = NativeWorkerWaits.poll(output, 2, java.util.concurrent.TimeUnit.MILLISECONDS);
 					} catch (InterruptedException e) {
 						Thread.currentThread().interrupt();
 						throw new IOException(e);

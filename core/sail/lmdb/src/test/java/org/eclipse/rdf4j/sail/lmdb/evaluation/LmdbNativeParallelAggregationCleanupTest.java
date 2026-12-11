@@ -1003,90 +1003,94 @@ class LmdbNativeParallelAggregationCleanupTest {
 
 	@Test
 	void tryOpenClosesEachSourceOnceWhenWorkerSubmissionIsRejected() throws Exception {
-		CountDownLatch running = new CountDownLatch(LmdbNativeParallelPipelines.MAX_POOL_TASKS);
-		CountDownLatch release = new CountDownLatch(1);
-		List<Future<?>> blockers = new ArrayList<>(LmdbNativeParallelPipelines.MAX_POOL_TASKS * 2);
-		String previousThreads = System.getProperty("rdf4j.lmdb.parallel.threads");
-		String previousMaxTasks = System.getProperty("rdf4j.lmdb.parallel.maxTasks");
-		String previousThreshold = System.getProperty("rdf4j.lmdb.parallel.minWorkEstimate");
-		EveryCloseCountingSource[] siblings = { new EveryCloseCountingSource(), new EveryCloseCountingSource(),
-				new EveryCloseCountingSource() };
-		try {
-			for (int i = 0; i < LmdbNativeParallelPipelines.MAX_POOL_TASKS; i++) {
-				blockers.add(LmdbNativeParallelPipelines.pool().submit(() -> {
-					running.countDown();
-					await(release);
-				}));
-			}
-			await(running);
-			for (int i = 0; i < LmdbNativeParallelPipelines.MAX_POOL_TASKS; i++) {
-				blockers.add(LmdbNativeParallelPipelines.pool().submit(() -> await(release)));
-			}
+		try (var executorScope = NativeParallelTestExecutor.install()) {
+			CountDownLatch running = new CountDownLatch(LmdbNativeParallelPipelines.MAX_POOL_TASKS);
+			CountDownLatch release = new CountDownLatch(1);
+			List<Future<?>> blockers = new ArrayList<>(LmdbNativeParallelPipelines.MAX_POOL_TASKS * 2);
+			String previousThreads = System.getProperty("rdf4j.lmdb.parallel.threads");
+			String previousMaxTasks = System.getProperty("rdf4j.lmdb.parallel.maxTasks");
+			String previousThreshold = System.getProperty("rdf4j.lmdb.parallel.minWorkEstimate");
+			EveryCloseCountingSource[] siblings = { new EveryCloseCountingSource(), new EveryCloseCountingSource(),
+					new EveryCloseCountingSource() };
+			try {
+				for (int i = 0; i < LmdbNativeParallelPipelines.MAX_POOL_TASKS; i++) {
+					blockers.add(LmdbNativeParallelPipelines.pool().submit(() -> {
+						running.countDown();
+						await(release);
+					}));
+				}
+				await(running);
+				for (int i = 0; i < LmdbNativeParallelPipelines.MAX_POOL_TASKS; i++) {
+					blockers.add(LmdbNativeParallelPipelines.pool().submit(() -> await(release)));
+				}
 
-			System.setProperty("rdf4j.lmdb.parallel.threads", "2");
-			System.setProperty("rdf4j.lmdb.parallel.maxTasks", "3");
-			System.setProperty("rdf4j.lmdb.parallel.minWorkEstimate", "0");
-			ParallelSourceOwner owner = new ParallelSourceOwner(siblings);
-			NativeRowsStep step = twoPatternStep(owner);
-			RowState row = new RowState(owner, step.layout, EmptyBindingSet.getInstance());
-			Arrays.fill(row.slots, NativeLmdbQuerySource.UNKNOWN_ID);
+				System.setProperty("rdf4j.lmdb.parallel.threads", "2");
+				System.setProperty("rdf4j.lmdb.parallel.maxTasks", "3");
+				System.setProperty("rdf4j.lmdb.parallel.minWorkEstimate", "0");
+				ParallelSourceOwner owner = new ParallelSourceOwner(siblings);
+				NativeRowsStep step = twoPatternStep(owner);
+				RowState row = new RowState(owner, step.layout, EmptyBindingSet.getInstance());
+				Arrays.fill(row.slots, NativeLmdbQuerySource.UNKNOWN_ID);
 
-			assertThatThrownBy(() -> LmdbNativeParallelPipelines.tryOpen(step, row))
-					.isInstanceOf(RejectedExecutionException.class);
-			assertThat(siblings).allSatisfy(source -> assertThat(source.closeCalls).isOne());
-		} finally {
-			release.countDown();
-			for (Future<?> blocker : blockers) {
-				blocker.get(10L, TimeUnit.SECONDS);
+				assertThatThrownBy(() -> LmdbNativeParallelPipelines.tryOpen(step, row))
+						.isInstanceOf(RejectedExecutionException.class);
+				assertThat(siblings).allSatisfy(source -> assertThat(source.closeCalls).isOne());
+			} finally {
+				release.countDown();
+				for (Future<?> blocker : blockers) {
+					blocker.get(10L, TimeUnit.SECONDS);
+				}
+				restoreProperty("rdf4j.lmdb.parallel.threads", previousThreads);
+				restoreProperty("rdf4j.lmdb.parallel.maxTasks", previousMaxTasks);
+				restoreProperty("rdf4j.lmdb.parallel.minWorkEstimate", previousThreshold);
 			}
-			restoreProperty("rdf4j.lmdb.parallel.threads", previousThreads);
-			restoreProperty("rdf4j.lmdb.parallel.maxTasks", previousMaxTasks);
-			restoreProperty("rdf4j.lmdb.parallel.minWorkEstimate", previousThreshold);
 		}
 	}
 
 	@Test
 	void startupRejectionClosesEveryUnsubmittedWorkerPlanFilter() throws Exception {
-		CountDownLatch running = new CountDownLatch(LmdbNativeParallelPipelines.MAX_POOL_TASKS);
-		CountDownLatch release = new CountDownLatch(1);
-		List<Future<?>> blockers = new ArrayList<>(LmdbNativeParallelPipelines.MAX_POOL_TASKS * 2);
-		try {
-			for (int i = 0; i < LmdbNativeParallelPipelines.MAX_POOL_TASKS; i++) {
-				blockers.add(LmdbNativeParallelPipelines.pool().submit(() -> {
-					running.countDown();
-					await(release);
-				}));
-			}
-			await(running);
-			for (int i = 0; i < LmdbNativeParallelPipelines.MAX_POOL_TASKS; i++) {
-				blockers.add(LmdbNativeParallelPipelines.pool().submit(() -> await(release)));
-			}
+		try (var executorScope = NativeParallelTestExecutor.install()) {
+			CountDownLatch running = new CountDownLatch(LmdbNativeParallelPipelines.MAX_POOL_TASKS);
+			CountDownLatch release = new CountDownLatch(1);
+			List<Future<?>> blockers = new ArrayList<>(LmdbNativeParallelPipelines.MAX_POOL_TASKS * 2);
+			try {
+				for (int i = 0; i < LmdbNativeParallelPipelines.MAX_POOL_TASKS; i++) {
+					blockers.add(LmdbNativeParallelPipelines.pool().submit(() -> {
+						running.countDown();
+						await(release);
+					}));
+				}
+				await(running);
+				for (int i = 0; i < LmdbNativeParallelPipelines.MAX_POOL_TASKS; i++) {
+					blockers.add(LmdbNativeParallelPipelines.pool().submit(() -> await(release)));
+				}
 
-			EveryCloseCountingSource[] sources = { new EveryCloseCountingSource(),
-					new EveryCloseCountingSource(), new EveryCloseCountingSource() };
-			NativeRowsStep step = twoPatternStep(sources[0]);
-			MultiJoinPlan original = (MultiJoinPlan) step.arg;
-			RecordingFilterFixture firstFilter = new RecordingFilterFixture(true, null, null);
-			RecordingFilterFixture secondFilter = new RecordingFilterFixture(true, null, null);
-			MultiJoinPlan[] workerPlans = {
-					new MultiJoinPlan(original.children,
-							new MaskedFilter[] { new MaskedFilter(firstFilter.recording, 0L) }),
-					new MultiJoinPlan(original.children,
-							new MaskedFilter[] { new MaskedFilter(secondFilter.recording, 0L) })
-			};
-			RowState consumerRow = new RowState(sources[0], step.layout, EmptyBindingSet.getInstance());
-			LmdbNativeParallelPipelines.ParallelRowCursor cursor = new LmdbNativeParallelPipelines.ParallelRowCursor(
-					step, consumerRow, (PatternPlan) original.children[0], workerPlans, sources,
-					new LmdbNativeParallelPipelines.TaskReservation(0), false);
+				EveryCloseCountingSource[] sources = { new EveryCloseCountingSource(),
+						new EveryCloseCountingSource(), new EveryCloseCountingSource() };
+				NativeRowsStep step = twoPatternStep(sources[0]);
+				MultiJoinPlan original = (MultiJoinPlan) step.arg;
+				RecordingFilterFixture firstFilter = new RecordingFilterFixture(true, null, null);
+				RecordingFilterFixture secondFilter = new RecordingFilterFixture(true, null, null);
+				MultiJoinPlan[] workerPlans = {
+						new MultiJoinPlan(original.children,
+								new MaskedFilter[] { new MaskedFilter(firstFilter.recording, 0L) }),
+						new MultiJoinPlan(original.children,
+								new MaskedFilter[] { new MaskedFilter(secondFilter.recording, 0L) })
+				};
+				RowState consumerRow = new RowState(sources[0], step.layout, EmptyBindingSet.getInstance());
+				LmdbNativeParallelPipelines.ParallelRowCursor cursor = new LmdbNativeParallelPipelines.ParallelRowCursor(
+						step, consumerRow, (PatternPlan) original.children[0], workerPlans, sources,
+						new LmdbNativeParallelPipelines.TaskReservation(0), false);
 
-			assertThatThrownBy(cursor::start).isInstanceOf(RejectedExecutionException.class);
-			assertThat(firstFilter.delegate.closeCalls).isOne();
-			assertThat(secondFilter.delegate.closeCalls).isOne();
-			assertThat(sources).allSatisfy(source -> assertThat(source.closeCalls).isOne());
-		} finally {
-			release.countDown();
-			for (Future<?> blocker : blockers) {
-				blocker.get(10L, TimeUnit.SECONDS);
+				assertThatThrownBy(cursor::start).isInstanceOf(RejectedExecutionException.class);
+				assertThat(firstFilter.delegate.closeCalls).isOne();
+				assertThat(secondFilter.delegate.closeCalls).isOne();
+				assertThat(sources).allSatisfy(source -> assertThat(source.closeCalls).isOne());
+			} finally {
+				release.countDown();
+				for (Future<?> blocker : blockers) {
+					blocker.get(10L, TimeUnit.SECONDS);
+				}
 			}
 		}
 	}

@@ -238,7 +238,8 @@ final class LmdbNativeParallelAggregation {
 		}
 		if (primaryFailure == null && workerPlans != null) {
 			try {
-				results = evaluate(it, plan, workerPlans, root, sources, threads, metrics, preparedRoot, partitions);
+				results = evaluate(it, plan, workerPlans, root, sources, threads, metrics, preparedRoot, partitions,
+						reservation);
 			} catch (RuntimeException | Error problem) {
 				primaryFailure = problem;
 			}
@@ -660,6 +661,14 @@ final class LmdbNativeParallelAggregation {
 			MultiJoinPlan[] workerPlans, PatternPlan root, NativeLmdbQuerySource.ParallelSource[] sources, int threads,
 			LmdbNativeAttemptMetrics metrics, PreparedRootScan preparedRoot,
 			LmdbRootScanPartition[] plannedPartitions) {
+		return evaluate(it, templatePlan, workerPlans, root, sources, threads, metrics, preparedRoot, plannedPartitions,
+				null);
+	}
+
+	private static List<BindingSet> evaluate(NativeGroupIteration it, MultiJoinPlan templatePlan,
+			MultiJoinPlan[] workerPlans, PatternPlan root, NativeLmdbQuerySource.ParallelSource[] sources, int threads,
+			LmdbNativeAttemptMetrics metrics, PreparedRootScan preparedRoot,
+			LmdbRootScanPartition[] plannedPartitions, LmdbNativeParallelPipelines.TaskReservation reservation) {
 		int expectedSources = threads + (plannedPartitions != null ? 0 : 1);
 		if (workerPlans == null || workerPlans.length != threads || sources == null
 				|| sources.length != expectedSources) {
@@ -683,7 +692,7 @@ final class LmdbNativeParallelAggregation {
 			LmdbNativeAttemptMetrics workerMetric = workerMetrics[i];
 			int worker = i;
 			try {
-				var replayContext = NativeExecutionContext.captureWorkerContext();
+				var replayContext = NativeExecutionContext.captureWorkerContext(reservation, it.cancellation);
 				futures.add(LmdbNativeParallelPipelines.pool().submit(() -> {
 					MultiJoinPlan workerPlan = null;
 					boolean handedToWorkerRunner = false;
@@ -755,7 +764,7 @@ final class LmdbNativeParallelAggregation {
 		for (Future<NativeGroupTable> future : futures) {
 			while (true) {
 				try {
-					results.add(future.get());
+					results.add(NativeWorkerWaits.get(future));
 					break;
 				} catch (InterruptedException e) {
 					interrupted = true;

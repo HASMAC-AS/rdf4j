@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 
 /**
  * Parallel partitioned execution of prefix-run group plans. The scan is tiled into more ranges than workers
@@ -117,6 +118,9 @@ final class LmdbNativeParallelPrefixRuns {
 				closeAll(sources);
 				return null;
 			}
+			List<Future<?>> futures = new ArrayList<>(workers);
+			AtomicReference<Throwable> failure = new AtomicReference<>();
+			NativeCancellationToken workerCancellation = new NativeCancellationToken(row.cancellation);
 			try {
 				int ranges = splits.length + 1;
 				List<long[]>[] rangeResults = newRangeResultArray(ranges);
@@ -124,19 +128,19 @@ final class LmdbNativeParallelPrefixRuns {
 				for (int i = 0; i < ranges; i++) {
 					queue.add(i);
 				}
-				List<Future<?>> futures = new ArrayList<>(workers);
-				AtomicReference<Throwable> failure = new AtomicReference<>();
-				var cursorOwner = row.cursorCancellation();
+				var cursorOwner = NativeLmdbQuerySource.captureCursorCancellation(workerCancellation);
 				for (int w = 0; w < workers; w++) {
 					NativeLmdbQuerySource workerSource = sources[w];
-					var replayContext = NativeExecutionContext.captureWorkerContext();
+					var replayContext = NativeExecutionContext.captureWorkerContext(reservation, workerCancellation);
 					futures.add(LmdbNativeParallelPipelines.pool().submit(() -> {
-						try (var replayScope = replayContext.activate()) {
+						try (var cancellationScope = workerCancellation.enter();
+								var replayScope = replayContext.activate()) {
 							var cancellation = cursorOwner.forWorker();
 							Integer range;
 							// abort check: once any worker failed (or the query thread was interrupted while
 							// draining), remaining ranges are abandoned instead of scanned to completion
 							while (failure.get() == null && (range = queue.poll()) != null) {
+								LmdbNativeWorkScheduler.checkpoint();
 								long[] lo = range == 0 ? null : splits[range - 1];
 								long[] hi = range == splits.length ? null : splits[range];
 								rangeResults[range] = collectRange(it, workerSource, subj, pred, obj, context, lo,
@@ -144,7 +148,13 @@ final class LmdbNativeParallelPrefixRuns {
 							}
 							return null;
 						} catch (Throwable t) {
+							if (t instanceof KernelQueryCancelledException stopped
+									&& stopped.origin() == workerCancellation && stopped.getSuppressed().length == 0
+									&& !workerCancellation.isUpstreamCancellationRequested()) {
+								return null;
+							}
 							failure.compareAndSet(null, t);
+							workerCancellation.requestCancellation();
 							throw t;
 						}
 					}));
@@ -152,7 +162,14 @@ final class LmdbNativeParallelPrefixRuns {
 				// Every future must be terminal before the finally below closes the shared worker sources
 				// (gap-analysis S1): a worker still iterating a cursor while its LMDB read transaction is
 				// reset/pooled is native undefined behaviour. This mirrors the kernel-aggregate drain.
-				Throwable firstProblem = awaitWorkersBeforeClose(futures, failure);
+				Throwable firstProblem = awaitWorkersBeforeClose(futures, failure, workerCancellation);
+				Throwable publishedProblem = failure.get();
+				if (publishedProblem != null && publishedProblem != firstProblem) {
+					if (firstProblem != null) {
+						publishedProblem.addSuppressed(firstProblem);
+					}
+					firstProblem = publishedProblem;
+				}
 				if (firstProblem != null) {
 					if (firstProblem instanceof Error) {
 						throw (Error) firstProblem;
@@ -172,6 +189,16 @@ final class LmdbNativeParallelPrefixRuns {
 				List<BindingSet> results = mergeAndMaterialize(it, filterRow, rangeResults);
 				PARALLEL_RUNS.incrementAndGet();
 				return results;
+			} catch (RuntimeException | Error problem) {
+				// A later capture or submission can fail after earlier workers entered native cursors. Publish the
+				// stop before draining every accepted task, just as on the normal completion path.
+				failure.compareAndSet(null, problem);
+				workerCancellation.requestCancellation();
+				Throwable workerProblem = awaitWorkersBeforeClose(futures, failure, workerCancellation);
+				if (workerProblem != null && workerProblem != problem && workerProblem != problem.getCause()) {
+					problem.addSuppressed(workerProblem);
+				}
+				throw problem;
 			} finally {
 				closeAll(sources);
 			}
@@ -193,16 +220,25 @@ final class LmdbNativeParallelPrefixRuns {
 	 * status is restored before returning.
 	 */
 	static Throwable awaitWorkersBeforeClose(List<Future<?>> futures, AtomicReference<Throwable> failure) {
+		return awaitWorkersBeforeClose(futures, failure, null);
+	}
+
+	private static Throwable awaitWorkersBeforeClose(List<Future<?>> futures, AtomicReference<Throwable> failure,
+			NativeCancellationToken workerCancellation) {
 		Throwable firstProblem = null;
 		boolean interrupted = false;
 		for (Future<?> future : futures) {
 			while (true) {
 				try {
-					future.get();
+					NativeWorkerWaits.get(future);
 					break;
 				} catch (InterruptedException e) {
 					interrupted = true;
 					failure.compareAndSet(null, e);
+					if (workerCancellation != null) {
+						// The future consumed the thread flag; queued CPU admission must see a durable stop too.
+						workerCancellation.requestCancellation();
+					}
 					if (firstProblem == null) {
 						firstProblem = e;
 					}

@@ -1,0 +1,140 @@
+Base: 68799c9526893999a6b97cd6bbd8477039ed4da8 (HASMAC-AS/rdf4j main)
+Branch: GH-0000-lmdb-elastic-morsel-execution
+Java: 25.0.5+8
+Baseline: mvn -B -ntp -Dmaven.compiler.showWarnings=false -T 1C -o -Dmaven.repo.local=.m2_repo -Pquick clean install => BUILD SUCCESS, 2:29
+Red: mvn -B -ntp -o -Dmaven.repo.local=.m2_repo -pl core/sail/lmdb -Dtest=LmdbNativeMorselSchedulingAdmissionTest,LmdbNativeParallelCommitSnapshotTest -DskipITs test => 3 tests, 3 assertion failures, 0 errors
+Admission failure: later query receives null reservation while first retains two workers at maxTasks=2.
+Snapshot failure (adjacency=false,true): real ordinary remove+add commit did not finish before pinned sibling snapshots closed.
+Detailed unchanged reports: evidence/baseline-admission.txt and evidence/baseline-snapshot.txt.
+-------------------------------------------------------------------------------
+Test set: org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeMorselBackpressureTest
+-------------------------------------------------------------------------------
+Tests run: 1, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 3.064 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeMorselBackpressureTest
+org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeMorselBackpressureTest.slowConsumerReleasesCpuCapacityForAnotherQuery -- Time elapsed: 3.061 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: a full result queue must release CPU capacity without consuming any first-query rows ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeMorselBackpressureTest.slowConsumerReleasesCpuCapacityForAnotherQuery(LmdbNativeMorselBackpressureTest.java:52)
+
+-------------------------------------------------------------------------------
+Test set: org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePathMorselTest
+-------------------------------------------------------------------------------
+Tests run: 2, Failures: 2, Errors: 0, Skipped: 0, Time elapsed: 10.70 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePathMorselTest
+org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePathMorselTest.highDegreeAdjacencyIsExpandedBySeveralWorkers(boolean)[1] -- Time elapsed: 5.584 s <<< FAILURE!
+java.lang.AssertionError:
+[one high-degree node must expose neighbor work to more than one frontier worker]
+Expecting size of:
+  [0]
+to be greater than 1 but was 1
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePathMorselTest.highDegreeAdjacencyIsExpandedBySeveralWorkers(LmdbNativePathMorselTest.java:91)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePathMorselTest.highDegreeAdjacencyIsExpandedBySeveralWorkers(boolean)[2] -- Time elapsed: 5.051 s <<< FAILURE!
+java.lang.AssertionError:
+[one high-degree node must expose neighbor work to more than one frontier worker]
+Expecting size of:
+  [0]
+to be greater than 1 but was 1
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePathMorselTest.highDegreeAdjacencyIsExpandedBySeveralWorkers(LmdbNativePathMorselTest.java:91)
+
+-------------------------------------------------------------------------------
+Test set: org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeWorkSchedulerTest
+-------------------------------------------------------------------------------
+Tests run: 13, Failures: 3, Errors: 0, Skipped: 0, Time elapsed: 0.220 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeWorkSchedulerTest
+org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeWorkSchedulerTest.nestedWorkerScopesMustCloseInOrder -- Time elapsed: 0.066 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: Expected java.lang.IllegalStateException to be thrown, but nothing was thrown.
+	at org.junit.jupiter.api.Assertions.assertThrows(Assertions.java:3234)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeWorkSchedulerTest.nestedWorkerScopesMustCloseInOrder(LmdbNativeWorkSchedulerTest.java:416)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeWorkSchedulerTest.nestedWorkerScopePollsItsOwnCancellationAtEntry -- Time elapsed: 0.005 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: Unexpected exception type thrown, expected: <java.lang.IllegalStateException> but was: <java.lang.AssertionError>
+	at org.junit.jupiter.api.Assertions.assertThrows(Assertions.java:3234)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeWorkSchedulerTest.nestedWorkerScopePollsItsOwnCancellationAtEntry(LmdbNativeWorkSchedulerTest.java:366)
+Caused by: java.lang.AssertionError: cancelled nested scope entered
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeWorkSchedulerTest.lambda$nestedWorkerScopePollsItsOwnCancellationAtEntry$2(LmdbNativeWorkSchedulerTest.java:370)
+	at org.junit.jupiter.api.AssertThrows.assertThrows(AssertThrows.java:54)
+	at org.junit.jupiter.api.AssertThrows.assertThrows(AssertThrows.java:35)
+	... 2 more
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeWorkSchedulerTest.nestedWorkerScopeKeepsItsCancellationAndRestoresTheOuterLeaseAfterFailure -- Time elapsed: 0.003 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: Expected java.lang.IllegalStateException to be thrown, but nothing was thrown.
+	at org.junit.jupiter.api.Assertions.assertThrows(Assertions.java:3234)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeWorkSchedulerTest.nestedWorkerScopeKeepsItsCancellationAndRestoresTheOuterLeaseAfterFailure(LmdbNativeWorkSchedulerTest.java:395)
+
+-------------------------------------------------------------------------------
+Test set: org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeExistsIntersectionLifecycleTest
+-------------------------------------------------------------------------------
+Tests run: 2, Failures: 2, Errors: 0, Skipped: 0, Time elapsed: 1.490 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeExistsIntersectionLifecycleTest
+org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeExistsIntersectionLifecycleTest.splitBoundariesDoNotCreateUnreservedWorkerSources -- Time elapsed: 1.361 s <<< FAILURE!
+java.lang.AssertionError:
+[three ranges must share the two admitted worker contexts]
+Expecting AtomicInteger(3) to have value:
+  2
+but did not.
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeExistsIntersectionLifecycleTest.splitBoundariesDoNotCreateUnreservedWorkerSources(LmdbNativeExistsIntersectionLifecycleTest.java:158)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeExistsIntersectionLifecycleTest.failedWorkerDrainsAcceptedSiblingBeforeClosingSources -- Time elapsed: 0.102 s <<< FAILURE!
+java.lang.AssertionError:
+[active native work must exit before either sibling source closes]
+Expecting AtomicBoolean(true) to have value:
+  false
+but did not.
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeExistsIntersectionLifecycleTest.failedWorkerDrainsAcceptedSiblingBeforeClosingSources(LmdbNativeExistsIntersectionLifecycleTest.java:131)
+
+-------------------------------------------------------------------------------
+Test set: org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePathMorselTest
+-------------------------------------------------------------------------------
+Tests run: 3, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 5.382 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePathMorselTest
+org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePathMorselTest.initialSingletonHubStartsParallelExpansion -- Time elapsed: 5.028 s <<< FAILURE!
+java.lang.AssertionError:
+[the first breadth level must split a bound high-degree start, before the frontier widens]
+Expecting
+  [-1]
+not to contain
+  [-1]
+but found
+  [-1]
+
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePathMorselTest.initialSingletonHubStartsParallelExpansion(LmdbNativePathMorselTest.java:124)
+
+-------------------------------------------------------------------------------
+Test set: org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardParallelLifecycleTest
+-------------------------------------------------------------------------------
+Tests run: 2, Failures: 2, Errors: 0, Skipped: 0, Time elapsed: 1.326 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardParallelLifecycleTest
+org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardParallelLifecycleTest.failedPreflightDrainsAcceptedHelpersBeforeClosingSources(boolean)[1] -- Time elapsed: 1.232 s <<< FAILURE!
+java.lang.AssertionError:
+[accepted wildcard helper probes must close before sibling sources]
+Expecting AtomicBoolean(true) to have value:
+  false
+but did not.
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardParallelLifecycleTest.failedPreflightDrainsAcceptedHelpersBeforeClosingSources(LmdbWildcardParallelLifecycleTest.java:161)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardParallelLifecycleTest.failedPreflightDrainsAcceptedHelpersBeforeClosingSources(boolean)[2] -- Time elapsed: 0.015 s <<< FAILURE!
+java.lang.AssertionError:
+[accepted wildcard helper probes must close before sibling sources]
+Expecting AtomicBoolean(true) to have value:
+  false
+but did not.
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardParallelLifecycleTest.failedPreflightDrainsAcceptedHelpersBeforeClosingSources(LmdbWildcardParallelLifecycleTest.java:161)
+
+
+Additional red batch: 2 tests, 2 assertion failures, 0 errors. Queued local pipeline close waits for another query CPU lease; unordered adjacency offset-sharing loses raw neighbor results. Reports: evidence/baseline-queued-pipeline-close.txt and evidence/baseline-unordered-path.txt.
+
+Prefix submission and virtual-worker counter red, 2026-12-11:
+Tests run: 5, Failures: 1, Errors: 3, Skipped: 0.
+PrefixRuns closes sibling sources before accepted work exits. Counter lifecycle failures are AssertionErrors wrapped by Future.get, showing completed worker entries retained; creating-thread owner preservation passes.
+See evidence/baseline-prefix-submission.txt and baseline-worker-counter-retention.txt.
+
+Broader integration exposed old capacity fixtures that required maxWorkerContexts=maxTasks, child-JVM Mockito missing its startup agent, and a cancellation fixture interrupting before the new admission boundary rather than during its injected IO. Assertions retained, setup migrated. Original reports preserved as evidence/broad-first-*.txt.
+
+Final lifecycle red batch: 8 tests, 4 failures, 0 errors. Virtual SPO cursor retention1, queued wildcard coordinator cancellation1, queued prefix submit cancellation1, interrupted queued path startup1 reproduced. Existing wildcard source-drain2 and both backpressure tests passed in fresh JVMs. See evidence/queued-lifecycle-and-native-cursor-red.log.
+
+Interrupted queued prefix drain regression: see evidence/baseline-interrupted-queued-prefix.txt; final local-stop bridge needed after Future.get consumes caller interrupt.
+
+Shared native-state future wait +persistent wildcard queued startup: red batch evidence/shared-state-and-persistent-tile-red.log and baseline reports saved.
+
+Path hub-to-singleton-tail red regression: evidence/baseline-path-singleton-tail.txt. Preserve hub splitting without worker barriers for an empty singleton tail.
+
+FINAL GREEN — mvnf full root quick install +selected LMDB verify
+Root reactor BUILD SUCCESS (01:53).
+Tests run: 1269, Failures: 0, Errors: 0, Skipped: 0; 85 completed classes.
+LMDB verify BUILD SUCCESS (02:56).
+Formatting check: 1957 Java files, no changes needed. All changed/new Java headers and Codex signatures verified.

@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.Mockito;
 
 /** Real executor rejection must retain every failure while releasing a never-started native worker family. */
 class LmdbNativeParallelStartupCleanupTest {
@@ -44,7 +45,9 @@ class LmdbNativeParallelStartupCleanupTest {
 		Path outputFile = directory.resolve("parallel-startup-rejection.log");
 		// Match the repository's existing child-JVM lifecycle test pattern. No parent executor is initialized.
 		List<String> command = List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-				"-ea", "-Xmx128m", "-Drdf4j.lmdb.parallel.maxTasks=2", "-cp", System.getProperty("java.class.path"),
+				"-ea", "-Xmx128m",
+				"-javaagent:" + Path.of(Mockito.class.getProtectionDomain().getCodeSource().getLocation().toURI()),
+				"-Drdf4j.lmdb.parallel.maxTasks=2", "-cp", System.getProperty("java.class.path"),
 				RejectionProbe.class.getName());
 		Process process = new ProcessBuilder(command).redirectErrorStream(true)
 				.redirectOutput(outputFile.toFile())
@@ -66,13 +69,15 @@ class LmdbNativeParallelStartupCleanupTest {
 	/** Owns the only parallel executor in this subprocess; no server, LMDB environment, or clock is needed. */
 	public static final class RejectionProbe {
 		public static void main(String[] arguments) throws Exception {
-			ThreadPoolExecutor executor = (ThreadPoolExecutor) LmdbNativeParallelPipelines.pool();
-			try (SaturatedPool saturation = new SaturatedPool(executor)) {
-				saturation.occupyWorkersAndQueue();
-				assertRejectedStartup();
+			try (var executorScope = NativeParallelTestExecutor.install()) {
+				ThreadPoolExecutor executor = (ThreadPoolExecutor) LmdbNativeParallelPipelines.pool();
+				try (SaturatedPool saturation = new SaturatedPool(executor)) {
+					saturation.occupyWorkersAndQueue();
+					assertRejectedStartup();
+				}
+				assertThat(executor.getQueue()).isEmpty();
+				System.out.println("STARTUP_REJECTION_SETTLED workers=" + executor.getMaximumPoolSize());
 			}
-			assertThat(executor.getQueue()).isEmpty();
-			System.out.println("STARTUP_REJECTION_SETTLED workers=" + executor.getMaximumPoolSize());
 		}
 
 		private static void assertRejectedStartup() throws Exception {

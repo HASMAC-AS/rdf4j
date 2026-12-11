@@ -258,6 +258,7 @@ class LmdbNativeParallelCapacityQuoteTest {
 			set(previous, "rdf4j.lmdb.parallel.enabled", "true");
 			set(previous, "rdf4j.lmdb.parallel.threads", "8");
 			set(previous, "rdf4j.lmdb.parallel.maxTasks", "8");
+			set(previous, "rdf4j.lmdb.parallel.maxWorkerContexts", "8");
 			set(previous, "rdf4j.lmdb.parallel.minWorkEstimate", "0");
 			set(previous, LmdbNativeParallelKernelRows.ENABLED_PROPERTY, "true");
 			set(previous, LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY, "true");
@@ -305,6 +306,7 @@ class LmdbNativeParallelCapacityQuoteTest {
 		set(previous, "rdf4j.lmdb.parallel.enabled", "true");
 		set(previous, "rdf4j.lmdb.parallel.threads", "8");
 		set(previous, "rdf4j.lmdb.parallel.maxTasks", "8");
+		set(previous, "rdf4j.lmdb.parallel.maxWorkerContexts", "8");
 		set(previous, "rdf4j.lmdb.parallel.minWorkEstimate", "0");
 		set(previous, "rdf4j.lmdb.parallel.rangePartition.enabled", "false");
 		try {

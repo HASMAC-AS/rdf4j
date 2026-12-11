@@ -104,7 +104,7 @@ final class LmdbNativeExchange {
 	static void offer(ArrayBlockingQueue<Morsel> queue, Morsel morsel, AtomicReference<Throwable> failure,
 			AtomicBoolean cancelled) throws IOException {
 		try {
-			while (!queue.offer(morsel, 50, TimeUnit.MILLISECONDS)) {
+			while (!NativeWorkerWaits.offer(queue, morsel, 50, TimeUnit.MILLISECONDS)) {
 				throwIfAborted(failure, cancelled);
 			}
 		} catch (InterruptedException e) {
@@ -266,6 +266,7 @@ final class LmdbNativeExchange {
 		}
 
 		private boolean refill() throws IOException {
+			LmdbNativeWorkScheduler.checkpoint();
 			while (true) {
 				if (row.cancellation.isCancellationRequested()) {
 					done = true;
@@ -370,12 +371,13 @@ final class LmdbNativeExchange {
 		}
 
 		Morsel take() throws IOException {
+			LmdbNativeWorkScheduler.checkpoint();
 			try {
 				while (true) {
 					if (row.cancellation.isCancellationRequested()) {
 						return Morsel.POISON;
 					}
-					Morsel morsel = queue.poll(50, TimeUnit.MILLISECONDS);
+					Morsel morsel = NativeWorkerWaits.poll(queue, 50, TimeUnit.MILLISECONDS);
 					if (morsel != null) {
 						return morsel;
 					}

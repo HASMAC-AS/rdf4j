@@ -361,7 +361,7 @@ public class LmdbSailStoreTest {
 	}
 
 	@Test
-	public void parallelNativeSourcesHoldTransactionReadLockUntilLastSiblingCloses() throws Exception {
+	public void parallelNativeSourcesRetainSnapshotsWithoutHoldingTransactionReadLock() throws Exception {
 		LmdbStore sail = (LmdbStore) ((SailRepository) repo).getSail();
 		LmdbSailStore backingStore = sail.getBackingStore();
 		TripleStore tripleStore = tripleStore(backingStore);
@@ -392,21 +392,19 @@ public class LmdbSailStoreTest {
 			});
 
 			assertTrue(writerAttempting.await(1, TimeUnit.SECONDS));
-			assertFalse("The sibling set must retain the transaction read lock",
-					writerAcquired.await(100, TimeUnit.MILLISECONDS));
+			assertTrue("Idle siblings must leave the transaction barrier available to native writers",
+					writerAcquired.await(1, TimeUnit.SECONDS));
+			writer.join(TimeUnit.SECONDS.toMillis(1));
+			assertFalse("The transaction writer must finish while both siblings remain open", writer.isAlive());
+			assertNull(writerFailure.get());
 
 			siblings[0].close();
 			siblings[0] = null;
-			assertFalse("Closing one sibling must not release the shared transaction read lock",
-					writerAcquired.await(100, TimeUnit.MILLISECONDS));
+			assertEquals("Closing one sibling must preserve the other's exact snapshot",
+					nativeSource.count(-1L, -1L, -1L, -1L), siblings[1].count(-1L, -1L, -1L, -1L));
 
 			siblings[1].close();
 			siblings[1] = null;
-			assertTrue("Closing the last sibling must release the shared transaction read lock",
-					writerAcquired.await(1, TimeUnit.SECONDS));
-			writer.join(TimeUnit.SECONDS.toMillis(1));
-			assertFalse("The transaction writer must finish after the last sibling closes", writer.isAlive());
-			assertNull(writerFailure.get());
 		} finally {
 			if (siblings != null) {
 				for (NativeLmdbQuerySource.ParallelSource sibling : siblings) {

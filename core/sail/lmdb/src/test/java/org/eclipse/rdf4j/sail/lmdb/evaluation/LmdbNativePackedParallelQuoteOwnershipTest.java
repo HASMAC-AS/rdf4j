@@ -387,6 +387,7 @@ class LmdbNativePackedParallelQuoteOwnershipTest {
 			set(previous, "rdf4j.lmdb.parallel.enabled", "true");
 			set(previous, "rdf4j.lmdb.parallel.threads", Integer.toString(workers));
 			set(previous, "rdf4j.lmdb.parallel.maxTasks", Integer.toString(workers));
+			set(previous, "rdf4j.lmdb.parallel.maxWorkerContexts", Integer.toString(workers));
 			set(previous, "rdf4j.lmdb.packedFtree.enabled", "true");
 			set(previous, "rdf4j.lmdb.packedFtree.parallel.enabled", "true");
 			set(previous, "rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition", "1");
@@ -415,6 +416,7 @@ class LmdbNativePackedParallelQuoteOwnershipTest {
 		set(previous, "rdf4j.lmdb.parallel.enabled", "true");
 		set(previous, "rdf4j.lmdb.parallel.threads", "4");
 		set(previous, "rdf4j.lmdb.parallel.maxTasks", "4");
+		set(previous, "rdf4j.lmdb.parallel.maxWorkerContexts", "4");
 		set(previous, "rdf4j.lmdb.packedFtree.enabled", "true");
 		set(previous, "rdf4j.lmdb.packedFtree.parallel.enabled", "true");
 		set(previous, "rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition", "1");
@@ -465,6 +467,7 @@ class LmdbNativePackedParallelQuoteOwnershipTest {
 		set(previous, "rdf4j.lmdb.parallel.enabled", "true");
 		set(previous, "rdf4j.lmdb.parallel.threads", "4");
 		set(previous, "rdf4j.lmdb.parallel.maxTasks", "4");
+		set(previous, "rdf4j.lmdb.parallel.maxWorkerContexts", "4");
 		set(previous, "rdf4j.lmdb.packedFtree.enabled", "true");
 		set(previous, "rdf4j.lmdb.packedFtree.parallel.enabled", "true");
 		set(previous, "rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition", "1");

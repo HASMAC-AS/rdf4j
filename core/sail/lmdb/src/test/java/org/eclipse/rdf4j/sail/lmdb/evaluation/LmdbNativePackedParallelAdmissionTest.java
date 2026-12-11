@@ -146,6 +146,7 @@ class LmdbNativePackedParallelAdmissionTest {
 		set("rdf4j.lmdb.parallel.enabled", "true");
 		set("rdf4j.lmdb.parallel.threads", "4");
 		set("rdf4j.lmdb.parallel.maxTasks", "4");
+		set("rdf4j.lmdb.parallel.maxWorkerContexts", "4");
 		set("rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition", "128");
 		set(LmdbNativePackedMorsels.ROWS_PROPERTY, "128");
 	}

@@ -24,6 +24,8 @@ import java.util.Map;
 import java.util.OptionalDouble;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -840,28 +842,30 @@ public class LmdbNativeParallelPipelinesTest {
 	@ValueSource(booleans = { false, true })
 	@Timeout(60)
 	void closingResultHandlesReuseOfTheCompletedWorkerThread(boolean failWorker) throws Exception {
-		int occupied = LmdbNativeParallelPipelines.MAX_POOL_TASKS - 3;
-		CountDownLatch entered = new CountDownLatch(occupied);
-		CountDownLatch release = new CountDownLatch(1);
-		List<Future<?>> occupiedTasks = new ArrayList<>();
-		try {
-			for (int i = 0; i < occupied; i++) {
-				occupiedTasks.add(LmdbNativeParallelPipelines.pool().submit(() -> {
-					entered.countDown();
-					try {
-						release.await();
-					} catch (InterruptedException failure) {
-						Thread.currentThread().interrupt();
-						throw new AssertionError(failure);
-					}
-				}));
-			}
-			assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
-			closingResultCancelsWorkersDeniedBeforeNativeDelegateClose(failWorker, false);
-		} finally {
-			release.countDown();
-			for (Future<?> task : occupiedTasks) {
-				task.get(10, TimeUnit.SECONDS);
+		try (var executorScope = NativeParallelTestExecutor.install()) {
+			int occupied = LmdbNativeParallelPipelines.MAX_POOL_TASKS - 3;
+			CountDownLatch entered = new CountDownLatch(occupied);
+			CountDownLatch release = new CountDownLatch(1);
+			List<Future<?>> occupiedTasks = new ArrayList<>();
+			try {
+				for (int i = 0; i < occupied; i++) {
+					occupiedTasks.add(LmdbNativeParallelPipelines.pool().submit(() -> {
+						entered.countDown();
+						try {
+							release.await();
+						} catch (InterruptedException failure) {
+							Thread.currentThread().interrupt();
+							throw new AssertionError(failure);
+						}
+					}));
+				}
+				assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+				closingResultCancelsWorkersDeniedBeforeNativeDelegateClose(failWorker, false);
+			} finally {
+				release.countDown();
+				for (Future<?> task : occupiedTasks) {
+					task.get(10, TimeUnit.SECONDS);
+				}
 			}
 		}
 	}
@@ -1218,7 +1222,7 @@ public class LmdbNativeParallelPipelinesTest {
 	private static void awaitWorkerReturnedToPool(Thread worker) {
 		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
 		while (System.nanoTime() < deadline) {
-			if (Arrays.stream(worker.getStackTrace())
+			if (worker.getState() == Thread.State.TERMINATED || Arrays.stream(worker.getStackTrace())
 					.anyMatch(frame -> frame.getClassName()
 							.equals("java.util.concurrent.ThreadPoolExecutor")
 							&& frame.getMethodName().equals("getTask"))) {
@@ -1312,6 +1316,75 @@ public class LmdbNativeParallelPipelinesTest {
 			if (interrupted) {
 				Thread.currentThread().interrupt();
 			}
+		}
+	}
+
+	@Test
+	@Timeout(15)
+	void closingAQueuedPipelineDoesNotWaitForAnotherQuerysCpuLease() throws Exception {
+		System.setProperty(MAX_TASKS_FLAG, "1");
+		String previousContexts = System.setProperty("rdf4j.lmdb.parallel.maxWorkerContexts", "2");
+		CountDownLatch holdingCapacity = new CountDownLatch(1);
+		CountDownLatch releaseCapacity = new CountDownLatch(1);
+		CountDownLatch closeCompleted = new CountDownLatch(1);
+		long failuresBefore = LmdbNativeParallelPipelines.WORKER_FAILURES.get();
+		try (var busyReservation = LmdbNativeParallelPipelines.tryReserveTasks(false, 1);
+				var queuedReservation = LmdbNativeParallelPipelines.tryReserveTasks(false, 1);
+				ExecutorService callers = Executors.newVirtualThreadPerTaskExecutor()) {
+			assertThat(busyReservation).isNotNull();
+			assertThat(queuedReservation).isNotNull();
+			var busyContext = NativeExecutionContext.captureWorkerContext(busyReservation,
+					new NativeCancellationToken());
+			Future<?> busy = callers.submit(() -> {
+				try (var worker = busyContext.activate()) {
+					holdingCapacity.countDown();
+					// Deliberately model a long morsel: this query retains its CPU lease until the test releases it.
+					releaseCapacity.await();
+				}
+				return null;
+			});
+			LmdbNativeParallelPipelines.ParallelRowCursor cursor = null;
+			Future<?> closeTask = null;
+			try {
+				assertThat(holdingCapacity.await(3, TimeUnit.SECONDS)).isTrue();
+				RepeatedSlotSource source = new RepeatedSlotSource(new long[0][]);
+				NativeSlotLayout layout = twoSlotLayout();
+				PatternPlan root = pattern(Term.slot(0), 7, Term.slot(1), 1);
+				PatternPlan suffix = pattern(Term.slot(0), 9, Term.slot(1), 1);
+				MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[] { root, suffix }, new MaskedFilter[0]);
+				RowState consumer = emptyNativeRow(source, layout);
+				NativeLmdbQuerySource.ParallelSource[] sources = source.openParallelSources(1);
+				cursor = new LmdbNativeParallelPipelines.ParallelRowCursor(nativeStep(source, plan, layout),
+						consumer, root, LmdbNativeParallelPipelines.forkWorkerPlans(plan, 1), sources,
+						queuedReservation, new org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition[0], true);
+				LmdbNativeParallelPipelines.ParallelRowCursor closingCursor = cursor;
+				closeTask = callers.submit(() -> {
+					closingCursor.close();
+					closeCompleted.countDown();
+				});
+				assertThat(closeCompleted.await(3, TimeUnit.SECONDS))
+						.as("local close must drain queued workers without waiting for another query's CPU lease")
+						.isTrue();
+				closeTask.get(3, TimeUnit.SECONDS);
+				assertThat(releaseCapacity.getCount()).isEqualTo(1L);
+				assertThat(cursor.tasks.getCount()).isZero();
+				assertThat(((RepeatedSlotSource) sources[0]).closeCount).isEqualTo(1);
+				assertThat(consumer.cancellation.isCancellationRequested())
+						.as("stopping one pipeline must not cancel its enclosing evaluation")
+						.isFalse();
+				assertThat(LmdbNativeParallelPipelines.WORKER_FAILURES.get()).isEqualTo(failuresBefore);
+			} finally {
+				releaseCapacity.countDown();
+				if (closeTask != null) {
+					closeTask.get(10, TimeUnit.SECONDS);
+				}
+				if (cursor != null) {
+					cursor.close();
+				}
+				busy.get(10, TimeUnit.SECONDS);
+			}
+		} finally {
+			restoreProperty("rdf4j.lmdb.parallel.maxWorkerContexts", previousContexts);
 		}
 	}
 
@@ -1644,6 +1717,7 @@ public class LmdbNativeParallelPipelinesTest {
 		private final Map<Long, Double> meanFanOut;
 		private final Map<Long, Value> values;
 		private long lazyValueCalls;
+		private int closeCount;
 
 		private RepeatedSlotSource(long[][] quads) {
 			this(quads, Map.of());
@@ -1667,6 +1741,7 @@ public class LmdbNativeParallelPipelinesTest {
 
 		@Override
 		public void close() {
+			closeCount++;
 		}
 
 		@Override

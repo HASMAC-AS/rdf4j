@@ -124,7 +124,7 @@ final class LmdbNativeDistinctRootCount {
 					ParallelSource sibling = sources[w];
 					Long low = w == 0 ? null : boundaries[w - 1];
 					Long high = w == workers - 1 ? null : boundaries[w];
-					var replayContext = NativeExecutionContext.captureWorkerContext();
+					var replayContext = NativeExecutionContext.captureWorkerContext(reservation, cancellation);
 					tasks.add(LmdbNativeParallelPipelines.pool().submit(() -> {
 						try (var replayScope = replayContext.activate();
 								var probe = sibling.newProbe(cursorOwner.forWorker())) {
@@ -158,7 +158,7 @@ final class LmdbNativeDistinctRootCount {
 					boolean joined = false;
 					while (!joined) {
 						try {
-							results[i] = tasks.get(i).get();
+							results[i] = NativeWorkerWaits.get(tasks.get(i));
 							joined = true;
 						} catch (InterruptedException failure) {
 							interrupted = true;
@@ -323,6 +323,7 @@ final class LmdbNativeDistinctRootCount {
 			long[] words = new long[1 << (WINDOW_BITS - 6)];
 			int[] touched = new int[words.length];
 			while (size != 0) {
+				LmdbNativeWorkScheduler.checkpoint();
 				check(cancellation, abort);
 				if (size == 1) {
 					skipTail(heads[heap[0]]);
@@ -427,6 +428,7 @@ final class LmdbNativeDistinctRootCount {
 					return false;
 				}
 				if (offset == available) {
+					LmdbNativeWorkScheduler.checkpoint();
 					check(cancellation, abort);
 					if (cursor == null) {
 						cursor = view.openKeyRunCursor(ordinal, end);

@@ -14,9 +14,6 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
-import java.lang.management.ManagementFactory;
-import java.lang.management.ThreadInfo;
-import java.lang.management.ThreadMXBean;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
@@ -66,6 +63,7 @@ class LmdbNativeParallelBackpressureCancellationTest {
 			setProperty(previousProperties, "rdf4j.lmdb.parallel.minWorkEstimate", "0");
 			setProperty(previousProperties, "rdf4j.lmdb.parallel.threads", Integer.toString(WORKERS));
 			setProperty(previousProperties, "rdf4j.lmdb.parallel.maxTasks", Integer.toString(WORKERS + 1));
+			setProperty(previousProperties, "rdf4j.lmdb.parallel.maxWorkerContexts", Integer.toString(WORKERS + 1));
 			setProperty(previousProperties, "rdf4j.lmdb.parallel.rangePartition.enabled", "true");
 			setProperty(previousProperties, "rdf4j.lmdb.packedFtree.enabled", "false");
 			setProperty(previousProperties, "rdf4j.lmdb.kernelInterpreter.enabled", "false");
@@ -147,7 +145,6 @@ class LmdbNativeParallelBackpressureCancellationTest {
 
 	private static void awaitFullOutputQueue(Set<Thread> workers, CountDownLatch workerScopesClosed,
 			long initialBatches, long initialPartitions) {
-		ThreadMXBean threads = ManagementFactory.getThreadMXBean();
 		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
 		while (System.nanoTime() < deadline) {
 			// The queue holds two pages per worker, and the caller consumed exactly one page for its first row.
@@ -155,7 +152,7 @@ class LmdbNativeParallelBackpressureCancellationTest {
 			if (workers.size() == WORKERS
 					&& LmdbNativeParallelPipelines.OUTPUT_BATCHES.get() >= initialBatches + WORKERS * 2L + 1L
 					&& workers.stream()
-							.allMatch(worker -> inOutputWait(threads.getThreadInfo(worker.threadId(), 64)))) {
+							.allMatch(LmdbNativeParallelBackpressureCancellationTest::inOutputWait)) {
 				return;
 			}
 			Thread.onSpinWait();
@@ -172,13 +169,12 @@ class LmdbNativeParallelBackpressureCancellationTest {
 						.append(LmdbNativeParallelPipelines.RANGE_PARTITIONS_PLANNED.get() - initialPartitions)
 						.append(')');
 		for (Thread worker : workers) {
-			ThreadInfo info = threads.getThreadInfo(worker.threadId(), 64);
 			diagnostics.append('\n').append(worker.getName()).append(": ");
-			if (info == null) {
+			if (!worker.isAlive()) {
 				diagnostics.append("terminated");
 			} else {
-				diagnostics.append(info.getThreadState());
-				for (StackTraceElement frame : info.getStackTrace()) {
+				diagnostics.append(worker.getState());
+				for (StackTraceElement frame : worker.getStackTrace()) {
 					diagnostics.append("\n\tat ").append(frame);
 				}
 			}
@@ -186,8 +182,8 @@ class LmdbNativeParallelBackpressureCancellationTest {
 		throw new AssertionError(diagnostics.toString());
 	}
 
-	private static boolean inOutputWait(ThreadInfo thread) {
-		if (thread == null || thread.getThreadState() != Thread.State.TIMED_WAITING) {
+	private static boolean inOutputWait(Thread thread) {
+		if (thread == null || thread.getState() != Thread.State.TIMED_WAITING) {
 			return false;
 		}
 		StackTraceElement[] stack = thread.getStackTrace();

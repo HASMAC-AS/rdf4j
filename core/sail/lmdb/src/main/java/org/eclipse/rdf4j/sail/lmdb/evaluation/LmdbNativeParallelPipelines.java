@@ -18,8 +18,8 @@ import java.util.Arrays;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -40,9 +40,11 @@ import org.slf4j.LoggerFactory;
  * Shared same-snapshot morsel scheduler for native pipelines. The query thread keeps its original source; one sibling
  * source scans the selected root pattern and worker-owned siblings run the remainder of the already-compiled physical
  * join/filter pipeline. Mutable rows, cursors, filters and output batches are confined to one worker. Only immutable
- * raw-id morsels and completed batches cross threads. Worker groups are admitted atomically against
- * {@code rdf4j.lmdb.parallel.maxTasks}, which defaults to the available processor count and is clamped to 1 through 65;
- * each query receives the largest useful group that currently fits, while a morsel producer stays on the query thread.
+ * raw-id morsels and completed batches cross threads. Retained worker contexts are admitted atomically against
+ * {@code rdf4j.lmdb.parallel.maxWorkerContexts}. Computing workers share the separate
+ * {@code rdf4j.lmdb.parallel.maxTasks} budget, yielding to other queries at morsel boundaries and while blocked.
+ * Virtual threads preserve worker-confined state across these scheduling points. A morsel producer stays on the query
+ * thread, outside the parallel-worker CPU budget.
  */
 @Experimental
 final class LmdbNativeParallelPipelines {
@@ -73,8 +75,9 @@ final class LmdbNativeParallelPipelines {
 	static final String MIN_WORK_ESTIMATE_PROPERTY = "rdf4j.lmdb.parallel.minWorkEstimate";
 	static final double DEFAULT_MIN_WORK_ESTIMATE = 2_048D;
 
-	private static final AtomicInteger THREAD_IDS = new AtomicInteger();
 	private static final AtomicInteger RESERVED_TASKS = new AtomicInteger();
+	private static final LmdbNativeWorkScheduler SCHEDULER = new LmdbNativeWorkScheduler(
+			LmdbNativeParallelPipelines::configuredMaxTasks);
 	private static volatile ExecutorService pool;
 
 	private LmdbNativeParallelPipelines() {
@@ -86,15 +89,8 @@ final class LmdbNativeParallelPipelines {
 			synchronized (LmdbNativeParallelPipelines.class) {
 				current = pool;
 				if (current == null) {
-					ThreadPoolExecutor boundedPool = new ThreadPoolExecutor(MAX_POOL_TASKS, MAX_POOL_TASKS, 60L,
-							TimeUnit.SECONDS, new ArrayBlockingQueue<>(MAX_POOL_TASKS), runnable -> {
-								Thread thread = new Thread(runnable,
-										"lmdb-native-parallel-" + THREAD_IDS.incrementAndGet());
-								thread.setDaemon(true);
-								return thread;
-							});
-					boundedPool.allowCoreThreadTimeOut(true);
-					pool = current = boundedPool;
+					pool = current = Executors.newThreadPerTaskExecutor(
+							Thread.ofVirtual().name("lmdb-native-parallel-", 0).factory());
 				}
 			}
 		}
@@ -114,6 +110,13 @@ final class LmdbNativeParallelPipelines {
 		return Math.max(1, Math.min(maxTasks, MAX_POOL_TASKS));
 	}
 
+	/** Retained cursors and worker state stay bounded even while their CPU leases are yielded. */
+	static int configuredMaxWorkerContexts() {
+		Integer configured = Integer.getInteger("rdf4j.lmdb.parallel.maxWorkerContexts");
+		int contexts = configured != null ? configured : configuredMaxTasks() * 4;
+		return Math.max(1, Math.min(contexts, MAX_POOL_TASKS * 4));
+	}
+
 	/** Keeps the stable execution-path name while exposing the workers actually granted by elastic admission. */
 	static String parallelStrategyLabel(String path, int workers, int plannedPartitionCount) {
 		return plannedPartitionCount > 0
@@ -122,16 +125,18 @@ final class LmdbNativeParallelPipelines {
 	}
 
 	/**
-	 * Atomically grants the largest worker group that fits the shared task budget. The morsel producer runs on the
-	 * query thread and therefore consumes no pool slot, but morsel mode still needs at least two workers to be worth
-	 * dispatching; range-partition mode remains useful with one independently scheduled worker.
+	 * Atomically grants the largest worker group that fits the retained-context budget. A group is no wider than the
+	 * CPU budget, but several groups can retain state while taking turns. The morsel producer runs on the query thread
+	 * and therefore consumes no worker slot, but morsel mode still needs at least two workers to be worth dispatching;
+	 * range-partition mode remains useful with one independently scheduled worker.
 	 */
 	static TaskReservation tryReserveTasks(boolean morselMode, int desiredWorkers) {
 		int minimumWorkers = morselMode ? 2 : 1;
 		if (desiredWorkers < minimumWorkers) {
 			return null;
 		}
-		int maxTasks = configuredMaxTasks();
+		desiredWorkers = Math.min(desiredWorkers, configuredMaxTasks());
+		int maxTasks = configuredMaxWorkerContexts();
 		while (true) {
 			int reserved = RESERVED_TASKS.get();
 			int grantedWorkers = Math.min(desiredWorkers, maxTasks - reserved);
@@ -148,7 +153,8 @@ final class LmdbNativeParallelPipelines {
 	/** Quote capacity without holding tasks while other strategies are being assessed. */
 	static TaskReservation quoteTasks(boolean morselMode, int desiredWorkers) {
 		int minimum = morselMode ? 2 : 1;
-		int granted = Math.min(desiredWorkers, configuredMaxTasks() - RESERVED_TASKS.get());
+		int granted = Math.min(Math.min(desiredWorkers, configuredMaxTasks()),
+				configuredMaxWorkerContexts() - RESERVED_TASKS.get());
 		return granted < minimum ? null : new TaskReservation(granted, false);
 	}
 
@@ -659,6 +665,7 @@ final class LmdbNativeParallelPipelines {
 		final int tasks;
 		private boolean admitted;
 		private boolean closed;
+		private LmdbNativeWorkScheduler.Group schedulingGroup;
 
 		TaskReservation(int tasks) {
 			this(tasks, true);
@@ -678,7 +685,7 @@ final class LmdbNativeParallelPipelines {
 			}
 			while (!admitted) {
 				int reserved = RESERVED_TASKS.get();
-				if (tasks > configuredMaxTasks() - reserved) {
+				if (tasks > configuredMaxTasks() || tasks > configuredMaxWorkerContexts() - reserved) {
 					return false;
 				}
 				admitted = RESERVED_TASKS.compareAndSet(reserved, reserved + tasks);
@@ -690,6 +697,18 @@ final class LmdbNativeParallelPipelines {
 			return tasks;
 		}
 
+		/** A query can own several operators without receiving several independent scheduling shares. */
+		synchronized LmdbNativeWorkScheduler.Group schedulingGroup(NativeCancellationToken cancellation) {
+			if (!admitted || closed) {
+				throw new IllegalStateException("Worker contexts are not admitted");
+			}
+			if (schedulingGroup == null) {
+				schedulingGroup = cancellation == null ? SCHEDULER.newGroup()
+						: SCHEDULER.newGroup(Long.valueOf(cancellation.evaluationId()));
+			}
+			return schedulingGroup;
+		}
+
 		@Override
 		public synchronized void close() {
 			if (!closed) {
@@ -697,8 +716,17 @@ final class LmdbNativeParallelPipelines {
 				if (admitted) {
 					RESERVED_TASKS.addAndGet(-tasks);
 				}
+				if (schedulingGroup != null) {
+					schedulingGroup.close();
+				}
 			}
 		}
+	}
+
+	static LmdbNativeWorkScheduler.Worker enterWorker(LmdbNativeWorkScheduler.Group group,
+			NativeCancellationToken cancellation) {
+		return SCHEDULER.enter(group,
+				cancellation == null ? NativeCancellationToken::checkCurrent : cancellation::check);
 	}
 
 	static final class OutputPage {
@@ -715,6 +743,8 @@ final class LmdbNativeParallelPipelines {
 	static final class ParallelRowCursor implements RowCursor {
 		final NativeRowsStep step;
 		final RowState consumerRow;
+		/** Local retirement must wake workers awaiting CPU capacity without stopping the enclosing evaluation. */
+		private final NativeCancellationToken workerCancellation;
 		final PatternPlan root;
 		/** Query-thread template; worker-owned copies are created after their sibling source is available. */
 		final MultiJoinPlan templatePlan;
@@ -777,6 +807,7 @@ final class LmdbNativeParallelPipelines {
 				TaskReservation reservation, LmdbRootScanPartition[] plannedPartitions, boolean start) {
 			this.step = step;
 			this.consumerRow = consumerRow;
+			this.workerCancellation = new NativeCancellationToken(consumerRow.cancellation);
 			this.root = root;
 			this.templatePlan = templatePlan;
 			this.workerEvaluationContext = resolveWorkerEvaluationContext(step, consumerRow);
@@ -809,7 +840,7 @@ final class LmdbNativeParallelPipelines {
 			try {
 				for (int i = 0; i < workerPlans.length; i++) {
 					int worker = i;
-					var replayContext = NativeExecutionContext.captureWorkerContext();
+					var replayContext = NativeExecutionContext.captureWorkerContext(reservation, workerCancellation);
 					futures.add(pool().submit(() -> {
 						if (templatePlan == null) {
 							runTask(() -> runWorker(worker), workerPlans[worker], sources[worker], replayContext);
@@ -822,7 +853,7 @@ final class LmdbNativeParallelPipelines {
 				pumpProducer();
 			} catch (RuntimeException | Error problem) {
 				recordStartupFailure(problem);
-				cancelled.set(true);
+				stopWorkers();
 				releaseUnsubmittedWorkers(submitted);
 				closeProducer();
 				awaitTasks();
@@ -856,7 +887,8 @@ final class LmdbNativeParallelPipelines {
 
 		void runTask(IoTask task, MultiJoinPlan ownedPlan, NativeLmdbQuerySource.ParallelSource ownedSource) {
 			started = true;
-			runTask(task, ownedPlan, ownedSource, NativeExecutionContext.captureWorkerContext());
+			runTask(task, ownedPlan, ownedSource,
+					NativeExecutionContext.captureWorkerContext(reservation, workerCancellation));
 		}
 
 		private void runTask(IoTask task, MultiJoinPlan ownedPlan, NativeLmdbQuerySource.ParallelSource ownedSource,
@@ -926,6 +958,11 @@ final class LmdbNativeParallelPipelines {
 			}
 		}
 
+		private void stopWorkers() {
+			workerCancellation.requestCancellation();
+			cancelled.set(true);
+		}
+
 		void recordTaskFailure(Throwable problem) {
 			recordTaskFailure(problem, null);
 		}
@@ -941,7 +978,14 @@ final class LmdbNativeParallelPipelines {
 					&& (consumerRow.cancellation.owns(cancellation)
 							|| context != null && context.ownsCancellation(cancellation.origin()))) {
 				ownerStopped.set(true);
-				cancelled.set(true);
+				stopWorkers();
+				return;
+			}
+			if (problem instanceof KernelQueryCancelledException cancellation && problem.getSuppressed().length == 0
+					&& cancellation.origin() == workerCancellation) {
+				// A local close or sibling failure also stops workers still queued for CPU capacity. This child
+				// token owns only this pipeline; the consumer's query and any later fallback remain active.
+				stopWorkers();
 				return;
 			}
 			if (problem instanceof ReadOperationClosedException closedOwner && problem.getSuppressed().length == 0
@@ -949,14 +993,14 @@ final class LmdbNativeParallelPipelines {
 				// The captured capability is still denied immediately. Caller close can reach the owner before
 				// its native delegate, so retain this cancellation separately from genuine execution failures.
 				ownerCancellation.compareAndSet(null, closedOwner);
-				cancelled.set(true);
+				stopWorkers();
 				return;
 			}
 			if (problem instanceof LmdbNativeExchange.OwnerInterruptedException interrupted
 					&& problem.getSuppressed().length == 0 && interrupted.getCause().getSuppressed().length == 0
 					&& context != null && context.ownsCancellation(interrupted.owner())) {
 				ownerStopped.set(true);
-				cancelled.set(true);
+				stopWorkers();
 				return;
 			}
 			if (problem == KernelQueryCancelledException.INSTANCE) {
@@ -979,7 +1023,7 @@ final class LmdbNativeParallelPipelines {
 			if (recorded && !alreadyRecordedAsCleanup && failureCounted.compareAndSet(false, true)) {
 				WORKER_FAILURES.incrementAndGet();
 			}
-			cancelled.set(true);
+			stopWorkers();
 			if (recorded) {
 				logger.debug("Native parallel pipeline worker failed", problem);
 			}
@@ -1042,7 +1086,7 @@ final class LmdbNativeParallelPipelines {
 				producerInitialized = true;
 				NativeLmdbQuerySource producerSource = sources[workerPlans.length];
 				producerRow = new RowState(producerSource, step.layout, consumerRow.base,
-						consumerRow.exactValuesMetrics, consumerRow.cancellation);
+						consumerRow.exactValuesMetrics, workerCancellation);
 				producerRow.memoryScope = consumerRow.memoryScope;
 				producerRow.runtimePlan = consumerRow.runtimePlan;
 				if (NativeRowSeeder.seed(producerRow.slots, step.layout, consumerRow.base, producerSource)) {
@@ -1111,7 +1155,7 @@ final class LmdbNativeParallelPipelines {
 		void runWorker(int worker, MultiJoinPlan plan) throws IOException {
 			NativeLmdbQuerySource source = sources[worker];
 			RowState row = new RowState(source, step.layout, consumerRow.base, consumerRow.exactValuesMetrics,
-					consumerRow.cancellation);
+					workerCancellation);
 			row.parallelOwnership = RowState.ParallelOwnership.OUTER_PIPELINE;
 			row.memoryScope = consumerRow.memoryScope;
 			row.runtimePlan = consumerRow.runtimePlan;
@@ -1200,11 +1244,12 @@ final class LmdbNativeParallelPipelines {
 		}
 
 		void offerOutput(OutputPage page) throws IOException {
+			LmdbNativeWorkScheduler.checkpoint();
 			try {
-				while (!output.offer(page, 50, TimeUnit.MILLISECONDS)) {
+				while (!NativeWorkerWaits.offer(output, page, 50, TimeUnit.MILLISECONDS)) {
 					LmdbNativeExchange.throwIfAborted(failure, cancelled);
 					// Result close can cancel the shared token while native workers defer delegate cleanup.
-					consumerRow.cancellation.check();
+					workerCancellation.check();
 				}
 			} catch (InterruptedException e) {
 				throw LmdbNativeExchange.interrupted(e);
@@ -1247,7 +1292,7 @@ final class LmdbNativeParallelPipelines {
 					throwFailure(failureToThrow());
 				}
 				try {
-					OutputPage page = output.poll(50, TimeUnit.MILLISECONDS);
+					OutputPage page = NativeWorkerWaits.poll(output, 50, TimeUnit.MILLISECONDS);
 					if (page == null) {
 						continue;
 					}
@@ -1383,7 +1428,7 @@ final class LmdbNativeParallelPipelines {
 				return;
 			}
 			closed = true;
-			cancelled.set(true);
+			stopWorkers();
 			// Only a cursor no worker ever ran has tasks nobody will count down. A caller that drives runTask or
 			// taskFinished itself owns that worker's cleanup, so releasing it here would close its source twice.
 			boolean noWorkerRan = !started;

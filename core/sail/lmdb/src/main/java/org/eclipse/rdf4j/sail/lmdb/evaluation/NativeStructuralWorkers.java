@@ -31,7 +31,7 @@ final class NativeStructuralWorkers {
 	static <T> T await(Future<T> future, NativeCancellationToken cancellation)
 			throws InterruptedException, ExecutionException {
 		try {
-			return future.get();
+			return NativeWorkerWaits.get(future);
 		} catch (InterruptedException | ExecutionException | RuntimeException | Error failure) {
 			cancellation.requestCancellation();
 			throw failure;
@@ -47,7 +47,7 @@ final class NativeStructuralWorkers {
 		for (Future<?> future : futures) {
 			for (;;) {
 				try {
-					future.get();
+					NativeWorkerWaits.get(future);
 					break;
 				} catch (InterruptedException problem) {
 					interrupted = true;

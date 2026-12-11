@@ -112,24 +112,40 @@ final class NativeExecutionContext implements AutoCloseable {
 
 	/** Captures ownership before dispatch; capture holds no worker resources if submission is rejected. */
 	static WorkerContext captureWorkerContext() {
+		return captureWorkerContext(null, null);
+	}
+
+	/** Retains a scheduling identity at dispatch, but acquires CPU capacity only inside worker cleanup guards. */
+	static WorkerContext captureWorkerContext(LmdbNativeParallelPipelines.TaskReservation reservation,
+			NativeCancellationToken cancellation) {
 		QueryExecutionContext.ReplayContext context = QueryExecutionContext.captureReplayContext();
 		NativeExecutionContext[] borrowed = BORROWED_PRODUCER_OWNERS.get();
-		if (context == null && borrowed == null) {
+		if (context == null && borrowed == null && reservation == null) {
 			return NO_WORKER_CONTEXT;
 		}
 		if (context != null) {
 			context.checkActive();
 		}
-		return new WorkerContext(context, borrowed);
+		return new WorkerContext(context, borrowed,
+				reservation == null ? null : reservation.schedulingGroup(cancellation), cancellation);
 	}
 
 	static final class WorkerContext {
 		private final QueryExecutionContext.ReplayContext context;
 		private final NativeExecutionContext[] borrowed;
+		private final LmdbNativeWorkScheduler.Group schedulingGroup;
+		private final NativeCancellationToken cancellation;
 
 		private WorkerContext(QueryExecutionContext.ReplayContext context, NativeExecutionContext[] borrowed) {
+			this(context, borrowed, null, null);
+		}
+
+		private WorkerContext(QueryExecutionContext.ReplayContext context, NativeExecutionContext[] borrowed,
+				LmdbNativeWorkScheduler.Group schedulingGroup, NativeCancellationToken cancellation) {
 			this.context = context;
 			this.borrowed = borrowed;
+			this.schedulingGroup = schedulingGroup;
+			this.cancellation = cancellation;
 		}
 
 		boolean ownsCancellation(Object owner) {
@@ -138,22 +154,33 @@ final class NativeExecutionContext implements AutoCloseable {
 
 		/** Called inside the worker's existing failure and source-cleanup guards. */
 		QueryExecutionContext.Activation activate() {
-			ProducerScope producer = ProducerScope.enter(borrowed);
+			var cursorWork = NativeCancellationToken.CursorWork.enterWorker();
+			ProducerScope producer = null;
+			QueryExecutionContext.Activation activation = null;
+			LmdbNativeWorkScheduler.Worker scheduled = null;
 			try {
-				QueryExecutionContext.Activation activation = context == null ? NO_WORKER_ACTIVATION
+				producer = ProducerScope.enter(borrowed);
+				activation = context == null ? NO_WORKER_ACTIVATION
 						: context.activate();
-				if (producer == null) {
-					return activation;
-				}
+				scheduled = schedulingGroup == null ? null
+						: LmdbNativeParallelPipelines.enterWorker(schedulingGroup, cancellation);
+				QueryExecutionContext.Activation captured = activation;
+				ProducerScope capturedProducer = producer;
+				LmdbNativeWorkScheduler.Worker capturedWorker = scheduled;
 				return () -> {
-					Throwable failure = KernelRuntime.closeResource(activation, null);
-					failure = KernelRuntime.closeResource(producer, failure);
+					Throwable failure = KernelRuntime.closeResource(capturedWorker, null);
+					failure = KernelRuntime.closeResource(captured, failure);
+					failure = KernelRuntime.closeResource(capturedProducer, failure);
+					failure = KernelRuntime.closeResource(cursorWork, failure);
 					if (failure != null) {
 						NativeContextClosingIteration.throwFailure(failure);
 					}
 				};
 			} catch (RuntimeException | Error failure) {
+				KernelRuntime.closeResource(scheduled, failure);
+				KernelRuntime.closeResource(activation, failure);
 				KernelRuntime.closeResource(producer, failure);
+				KernelRuntime.closeResource(cursorWork, failure);
 				throw failure;
 			}
 		}
@@ -280,11 +307,11 @@ final class NativeExecutionContext implements AutoCloseable {
 		}
 
 		void await() throws InterruptedException {
-			pending().await();
+			NativeWorkerWaits.await(pending());
 		}
 
 		boolean await(long timeout, TimeUnit unit) throws InterruptedException {
-			return pending().await(timeout, unit);
+			return NativeWorkerWaits.await(pending(), timeout, unit);
 		}
 
 		private CountDownLatch pending() {
@@ -813,7 +840,9 @@ final class NativeExecutionContext implements AutoCloseable {
 
 	@SuppressWarnings("unchecked")
 	private static <T> T awaitNativeState(NativeStateInitialization initialization) {
-		try {
+		// The initializer may itself yield or await nested workers. A joining worker must leave CPU capacity
+		// available for it, and reacquisition must preserve the published state or its original failure.
+		try (var blocked = initialization.result.isDone() ? null : LmdbNativeWorkScheduler.blockingCleanup()) {
 			return (T) initialization.result.join();
 		} catch (CompletionException failure) {
 			throw nativeStateFailure(failure.getCause());

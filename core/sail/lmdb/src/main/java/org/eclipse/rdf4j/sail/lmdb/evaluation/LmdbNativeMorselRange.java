@@ -41,6 +41,7 @@ final class LmdbNativeMorselRange {
 
 	/** The optional boundary function can only extend a cut, never shrink or wrap it. */
 	Range claim(LongUnaryOperator boundary) {
+		LmdbNativeWorkScheduler.checkpoint();
 		for (;;) {
 			long from = next.get();
 			if (from >= size)

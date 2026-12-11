@@ -46,7 +46,8 @@ class LmdbNativeDistinctRootCountTest {
 	void properties() {
 		Map<String, String> properties = Map.of("rdf4j.lmdb.parallel.enabled", "true",
 				"rdf4j.lmdb.parallel.rangePartition.enabled", "true", "rdf4j.lmdb.parallel.threads", "8",
-				"rdf4j.lmdb.parallel.maxTasks", "64", "rdf4j.lmdb.parallel.minWorkEstimate", "0");
+				"rdf4j.lmdb.parallel.maxTasks", "64", "rdf4j.lmdb.parallel.maxWorkerContexts", "64",
+				"rdf4j.lmdb.parallel.minWorkEstimate", "0");
 		properties.forEach((key, value) -> {
 			saved.put(key, System.getProperty(key));
 			System.setProperty(key, value);

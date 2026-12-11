@@ -396,7 +396,8 @@ final class LmdbNativeRunCountHistogram implements NativeAggregateAlternative {
 						if (adjacencyWorker && workerPredicates != null) {
 							local.counts.reserveWorkspace(Math.multiplyExact(4096L, workerPredicates.length));
 						}
-						var replayContext = NativeExecutionContext.captureWorkerContext();
+						var replayContext = NativeExecutionContext.captureWorkerContext(reservation,
+								workerCancellation);
 						futures.add(LmdbNativeParallelPipelines.pool().submit(() -> {
 							long roots = 0L;
 							long denseRanges = 0L;
@@ -412,6 +413,7 @@ final class LmdbNativeRunCountHistogram implements NativeAggregateAlternative {
 										: null) {
 									RangeWork work;
 									while ((work = queue.poll()) != null) {
+										LmdbNativeWorkScheduler.checkpoint();
 										workerCancellation.check();
 										if (adjacencyWorker) {
 											long denseRoots = -1L;

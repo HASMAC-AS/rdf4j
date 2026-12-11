@@ -367,7 +367,7 @@ final class LmdbNativeParallelKernelRows {
 			int workerIndex = w;
 			AtomicBoolean startupReported = new AtomicBoolean();
 			try {
-				var replayContext = NativeExecutionContext.captureWorkerContext();
+				var replayContext = NativeExecutionContext.captureWorkerContext(reservation, workerCancellation);
 				futures.add(LmdbNativeParallelPipelines.pool().submit(() -> {
 					try (var worker = tasks.enter(() -> {
 						if (startupReported.compareAndSet(false, true)) {
@@ -454,7 +454,7 @@ final class LmdbNativeParallelKernelRows {
 		while (first == null && endedWorkers < threads && failure.get() == null && ownerCancellation.get() == null
 				&& coordinatorInterruption == null && !row.cancellation.isCancellationRequested()) {
 			try {
-				Page page = output.poll(50, TimeUnit.MILLISECONDS);
+				Page page = NativeWorkerWaits.poll(output, 50, TimeUnit.MILLISECONDS);
 				if (page == Page.END) {
 					endedWorkers++;
 				} else if (page != null) {
@@ -599,7 +599,7 @@ final class LmdbNativeParallelKernelRows {
 				&& coordinatorInterruption == null
 				&& !row.cancellation.isCancellationRequested()) {
 			try {
-				Page page = output.poll(50, TimeUnit.MILLISECONDS);
+				Page page = NativeWorkerWaits.poll(output, 50, TimeUnit.MILLISECONDS);
 				if (page == Page.END) {
 					endedWorkers++;
 				} else if (page != null) {
@@ -775,7 +775,7 @@ final class LmdbNativeParallelKernelRows {
 			if (startupReported.compareAndSet(false, true)) {
 				startup.countDown();
 			}
-			startup.await();
+			NativeWorkerWaits.await(startup);
 			if (workerRow.cancellation.isCancellationRequested()) {
 				workerRow.cancellation.check();
 			}
@@ -786,6 +786,7 @@ final class LmdbNativeParallelKernelRows {
 			long[] buffer = new long[stride * FILL_ROWS];
 			while (!cancelled.get() && failure.get() == null
 					&& !workerRow.cancellation.isCancellationRequested()) {
+				LmdbNativeWorkScheduler.checkpoint();
 				// One unit of work per kernel instance: a key-ordinal window, or one planned scan range.
 				long[] range = null;
 				LmdbRootScanPartition scanPartition = null;
@@ -1013,7 +1014,8 @@ final class LmdbNativeParallelKernelRows {
 	/** Bounded hand-off with abort checks; false means the group is shutting down and the worker should stop. */
 	private static boolean offer(ArrayBlockingQueue<Page> output, Page page, AtomicReference<Throwable> failure,
 			AtomicBoolean cancelled) throws InterruptedException {
-		while (!output.offer(page, 50, TimeUnit.MILLISECONDS)) {
+		LmdbNativeWorkScheduler.checkpoint();
+		while (!NativeWorkerWaits.offer(output, page, 50, TimeUnit.MILLISECONDS)) {
 			if (cancelled.get() || failure.get() != null) {
 				return false;
 			}
@@ -1265,7 +1267,7 @@ final class LmdbNativeParallelKernelRows {
 						return false;
 					}
 					try {
-						page = output.poll(50, TimeUnit.MILLISECONDS);
+						page = NativeWorkerWaits.poll(output, 50, TimeUnit.MILLISECONDS);
 					} catch (InterruptedException e) {
 						Thread.currentThread().interrupt();
 						close();

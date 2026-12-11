@@ -1582,11 +1582,13 @@ public class LmdbNativePropertyPathTest {
 		String previousEnabled = System.getProperty(PARALLEL_ENABLED);
 		String previousThreads = System.getProperty(PARALLEL_THREADS);
 		String previousMaxTasks = System.getProperty(PARALLEL_MAX_TASKS);
+		String previousContexts = System.getProperty("rdf4j.lmdb.parallel.maxWorkerContexts");
 		String previousParallelMin = System.getProperty(PATH_FRONTIER_PARALLEL_MIN);
 		try {
 			System.setProperty(PARALLEL_ENABLED, "true");
 			System.setProperty(PARALLEL_THREADS, "2");
 			System.setProperty(PARALLEL_MAX_TASKS, "2");
+			System.setProperty("rdf4j.lmdb.parallel.maxWorkerContexts", "2");
 			System.setProperty(PATH_FRONTIER_PARALLEL_MIN, "2");
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				long statements = connection.size();
@@ -1606,6 +1608,7 @@ public class LmdbNativePropertyPathTest {
 			restoreProperty(PARALLEL_ENABLED, previousEnabled);
 			restoreProperty(PARALLEL_THREADS, previousThreads);
 			restoreProperty(PARALLEL_MAX_TASKS, previousMaxTasks);
+			restoreProperty("rdf4j.lmdb.parallel.maxWorkerContexts", previousContexts);
 			restoreProperty(PATH_FRONTIER_PARALLEL_MIN, previousParallelMin);
 		}
 	}

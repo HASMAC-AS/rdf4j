@@ -4351,15 +4351,36 @@ class TripleStore implements Closeable {
 
 	private SpoExistenceCursor prepareSpoExistenceCursor(Txn txnRef, long txn, int dbi, TripleIndex index,
 			boolean explicit, MemoryStack stack) throws IOException {
-		SpoExistenceCursor cursor = spoExistenceCursor.get();
+		// Virtual query workers are short-lived. A store-wide registry of their thread-local cursors would retain
+		// native handles after every task. The existing transaction pool owns these handles and closes them when
+		// their source retires. Keeping the state on the transaction also avoids locking an old transaction when
+		// one logical worker alternates between several active sources. withGeneration holds this Txn's monitor.
+		boolean transactionOwned = Thread.currentThread().isVirtual() && txnRef.recordCursors != null;
+		SpoExistenceCursor cursor;
+		if (transactionOwned) {
+			cursor = txnRef.spoExistenceCursor;
+			if (cursor == null) {
+				txnRef.spoExistenceCursor = cursor = new SpoExistenceCursor();
+			}
+			if (cursor.pooledCursor != null) {
+				cursor.cursor = cursor.pooledCursor.handle;
+			}
+		} else {
+			cursor = spoExistenceCursor.get();
+		}
 		long txnVersion = txnRef.version();
 		if (cursor.cursor != 0 && (cursor.dbi != dbi || cursor.index != index)) {
 			cursor.close();
 		}
 		if (cursor.cursor == 0) {
-			PointerBuffer pp = stack.mallocPointer(1);
-			E(mdb_cursor_open(txn, dbi, pp));
-			cursor.cursor = pp.get(0);
+			if (transactionOwned) {
+				cursor.pooledCursor = txnRef.recordCursors.acquire(dbi);
+				cursor.cursor = cursor.pooledCursor.handle;
+			} else {
+				PointerBuffer pp = stack.mallocPointer(1);
+				E(mdb_cursor_open(txn, dbi, pp));
+				cursor.cursor = pp.get(0);
+			}
 			cursor.owner = txnRef;
 			cursor.txn = txn;
 			cursor.txnVersion = txnVersion;
@@ -4460,8 +4481,10 @@ class TripleStore implements Closeable {
 		spoExistenceCursor.remove();
 	}
 
-	private static final class SpoExistenceCursor implements Closeable {
+	/** Package visibility lets an owned Txn retain its virtual-worker cache without a store-wide registry. */
+	static final class SpoExistenceCursor implements Closeable {
 		long cursor;
+		private ReadCursorPool.Cursor pooledCursor;
 		Txn owner;
 		long txn;
 		long txnVersion;
@@ -4475,6 +4498,9 @@ class TripleStore implements Closeable {
 		long lastRequestedObj = -1;
 		final byte[] currentPrefix = new byte[TripleIndex.MAX_KEY_LENGTH];
 		int currentPrefixLength;
+
+		private SpoExistenceCursor() {
+		}
 
 		void markExhausted(TripleIndex index, int dbi, boolean explicit, long subj, long pred, long obj) {
 			this.index = index;
@@ -4490,10 +4516,14 @@ class TripleStore implements Closeable {
 
 		@Override
 		public void close() {
-			if (cursor != 0) {
+			if (pooledCursor != null) {
+				assert Thread.holdsLock(owner);
+				owner.recordCursors.release(pooledCursor, false);
+				pooledCursor = null;
+			} else if (cursor != 0) {
 				mdb_cursor_close(cursor);
-				cursor = 0;
 			}
+			cursor = 0;
 			owner = null;
 			txn = 0;
 			txnVersion = 0;

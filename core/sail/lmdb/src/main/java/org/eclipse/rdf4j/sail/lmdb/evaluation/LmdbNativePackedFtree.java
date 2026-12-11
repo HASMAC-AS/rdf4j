@@ -900,7 +900,7 @@ final class LmdbNativePackedFtree {
 				MultiJoinPlan workerJoin = workerJoins[i];
 				NativeLmdbQuerySource workerSource = sources[i];
 				try {
-					var replayContext = NativeExecutionContext.captureWorkerContext();
+					var replayContext = NativeExecutionContext.captureWorkerContext(reservation, row.cancellation);
 					futures.add(LmdbNativeParallelPipelines.pool().submit(() -> {
 						try (var replayScope = replayContext.activate()) {
 							return runPartitionWorker(workerJoin, workerSource, row, plan.root.slot, demandedSlots,
@@ -921,7 +921,7 @@ final class LmdbNativePackedFtree {
 			for (Future<HashMap<GroupKey, AggState>> future : futures) {
 				while (true) {
 					try {
-						maps.add(future.get());
+						maps.add(NativeWorkerWaits.get(future));
 						break;
 					} catch (InterruptedException e) {
 						interrupted = true;
@@ -1032,6 +1032,7 @@ final class LmdbNativePackedFtree {
 			}
 			for (int index = nextPartition.getAndIncrement(); index < partitions.length
 					&& failure.get() == null; index = nextPartition.getAndIncrement()) {
+				LmdbNativeWorkScheduler.checkpoint();
 				runtime.resetRoots(partitions[index].openFor(runtime));
 				collected = mergeGroupMaps(collected,
 						collectGroups(runtime, workerPlan, workerRow, groupSlots, aggregates, context),

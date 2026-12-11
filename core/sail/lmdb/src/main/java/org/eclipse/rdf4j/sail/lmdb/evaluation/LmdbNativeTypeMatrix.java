@@ -747,7 +747,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 						int workerIndex = worker;
 						NativeLmdbQuerySource workerSource = sources[worker];
 						int[] workerAcceptedOrdinals = acceptedOrdinals;
-						var replayContext = NativeExecutionContext.captureWorkerContext();
+						var replayContext = NativeExecutionContext.captureWorkerContext(reservation, queryCancellation);
 						futures.add(LmdbNativeParallelPipelines.pool().submit(() -> {
 							try (var replayScope = replayContext.activate();
 									LmdbNativeProbeDeadline.Scope ignored = LmdbNativeProbeDeadline
@@ -774,7 +774,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 				boolean supported = true;
 				for (Future<ParallelPlaneResult> future : futures) {
 					try {
-						ParallelPlaneResult result = future.get();
+						ParallelPlaneResult result = NativeWorkerWaits.get(future);
 						supported &= result.supported;
 						if (result.supported) {
 							counters.mergeFrom(result.counters);
@@ -1026,6 +1026,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 			NativeAdjacency.FiberBatch fibers = linkageMode() ? new NativeAdjacency.FiberBatch(BATCH_ROWS) : null;
 			while (workerFailure.get() == null) {
 				pollCancellation(++pollTick);
+				LmdbNativeWorkScheduler.checkpoint();
 				// Morsels are coarse: poll the query token once per claimed morsel regardless of the tick mask.
 				NativeCancellationToken.checkCurrent();
 				TypeDomainMorsel morsel = deques[workerIndex].pollLast();
@@ -1294,7 +1295,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 					for (int worker = 0; worker < workers; worker++) {
 						int workerIndex = worker;
 						NativeLmdbQuerySource workerSource = sources[worker];
-						var replayContext = NativeExecutionContext.captureWorkerContext();
+						var replayContext = NativeExecutionContext.captureWorkerContext(reservation, queryCancellation);
 						futures.add(LmdbNativeParallelPipelines.pool().submit(() -> {
 							try (var replayScope = replayContext.activate();
 									LmdbNativeProbeDeadline.Scope ignored = LmdbNativeProbeDeadline
@@ -1321,7 +1322,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 				boolean supported = true;
 				for (Future<ParallelPlaneResult> future : futures) {
 					try {
-						ParallelPlaneResult result = future.get();
+						ParallelPlaneResult result = NativeWorkerWaits.get(future);
 						supported &= result.supported;
 						if (result.supported) {
 							counters.mergeFrom(result.counters);
@@ -1377,6 +1378,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 			int pollTick = 0;
 			while (workerFailure.get() == null) {
 				pollCancellation(++pollTick);
+				LmdbNativeWorkScheduler.checkpoint();
 				// Morsels are coarse: poll the query token once per claimed morsel regardless of the tick mask.
 				NativeCancellationToken.checkCurrent();
 				PageMorsel morsel = deques[workerIndex].pollLast();
@@ -1579,7 +1581,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 					for (int worker = 0; worker < workers; worker++) {
 						int workerIndex = worker;
 						NativeLmdbQuerySource workerSource = sources[worker];
-						var replayContext = NativeExecutionContext.captureWorkerContext();
+						var replayContext = NativeExecutionContext.captureWorkerContext(reservation, queryCancellation);
 						futures.add(LmdbNativeParallelPipelines.pool().submit(() -> {
 							try (var replayScope = replayContext.activate();
 									LmdbNativeProbeDeadline.Scope ignored = LmdbNativeProbeDeadline
@@ -1605,7 +1607,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 				boolean supported = true;
 				for (Future<ParallelPlaneResult> future : futures) {
 					try {
-						ParallelPlaneResult result = future.get();
+						ParallelPlaneResult result = NativeWorkerWaits.get(future);
 						supported &= result.supported;
 						if (result.supported) {
 							counters.mergeFrom(result.counters);
@@ -1671,6 +1673,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 				int pollTick = 0;
 				while (workerFailure.get() == null) {
 					pollCancellation(++pollTick);
+					LmdbNativeWorkScheduler.checkpoint();
 					// Morsels are coarse: poll the query token once per claimed morsel regardless of the tick mask.
 					NativeCancellationToken.checkCurrent();
 					PlaneMorsel morsel = deques[workerIndex].pollLast();
@@ -4375,7 +4378,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 				try {
 					for (int w = 0; w < workers; w++) {
 						NativeLmdbQuerySource workerSource = sources[w];
-						var replayContext = NativeExecutionContext.captureWorkerContext();
+						var replayContext = NativeExecutionContext.captureWorkerContext(reservation, queryCancellation);
 						futures.add(LmdbNativeParallelPipelines.pool().submit(() -> {
 							Map<GroupKey, long[]> local = new HashMap<>();
 							try (var replayScope = replayContext.activate();
@@ -4391,6 +4394,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 									Integer range;
 									int pollTick = 0;
 									while (workerFailure.get() == null && (range = queue.poll()) != null) {
+										LmdbNativeWorkScheduler.checkpoint();
 										NativeCancellationToken.checkCurrent();
 										pollCancellation(++pollTick);
 										long[] lo = range == 0 ? null : splits[range - 1];
@@ -4424,7 +4428,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 				for (Future<Map<GroupKey, long[]>> future : futures) {
 					pollCancellation(++mergePollTick);
 					try {
-						for (Map.Entry<GroupKey, long[]> entry : future.get().entrySet()) {
+						for (Map.Entry<GroupKey, long[]> entry : NativeWorkerWaits.get(future).entrySet()) {
 							pollCancellation(++mergePollTick);
 							merged.computeIfAbsent(entry.getKey(), ignored -> new long[1])[0] += entry.getValue()[0];
 						}

@@ -1038,7 +1038,7 @@ final class LmdbNativePackedMorsels {
 			outputMemory = memory;
 			this.aggregateFootprint = aggregateFootprint;
 			this.aggregateLedger = aggregateLedger;
-			execution = new LmdbNativeMorselExecutor<>(sources.length, queuePages, parent.cancellation);
+			execution = new LmdbNativeMorselExecutor<>(sources.length, queuePages, parent.cancellation, reservation);
 			contexts = new AggContext[sources.length];
 			tables = new NativeGroupTable[sources.length];
 			workerMemory = new WorkerAggregateMemory[sources.length];
@@ -1264,6 +1264,7 @@ final class LmdbNativePackedMorsels {
 				NativeReducerExchange.Accumulator partials = typedGroups == null ? null : aggregate.exchange.worker();
 				NativeReducerExchange.Sink receive = partials == null ? null : this::addTypedPartials;
 				while (!execution.stopped()) {
+					LmdbNativeWorkScheduler.checkpoint();
 					int at = nextJob.get();
 					if (at >= jobs.size())
 						break;

@@ -629,7 +629,7 @@ final class LmdbNativeParallelKernelAggregate {
 			return retainedResults = execute(lowered, workerKernel, orderedInput, completeRanges, rootAdjacency,
 					rootDomain,
 					rootWildcard, rootNodeDomainIntersection, rootScan, partitionPlan, domains, rootKeys,
-					scanPartitions, sources, threads, row, emitter, workerFactory, workerExecutor);
+					scanPartitions, sources, threads, row, emitter, workerFactory, workerExecutor, reservation);
 		} catch (RuntimeException | Error problem) {
 			primaryFailure = problem;
 			throw problem;
@@ -828,7 +828,7 @@ final class LmdbNativeParallelKernelAggregate {
 				NativeLmdbQuerySource.ParallelSource workerSource = sources[worker];
 				TypeMatrixTask initialTask = initialTasks[worker];
 				try {
-					var replayContext = NativeExecutionContext.captureWorkerContext();
+					var replayContext = NativeExecutionContext.captureWorkerContext(reservation, emitter.cancellation);
 					futures.add(workerExecutor.submit(() -> {
 						try (var noSpill = NativeExecutionContext.refuseAggregateSpill();
 								var dictionaryReader = workerSource.openWorkerDictionaryReader();
@@ -977,6 +977,7 @@ final class LmdbNativeParallelKernelAggregate {
 			try {
 				boolean firstMorsel = true;
 				while (failure.get() == null) {
+					LmdbNativeWorkScheduler.checkpoint();
 					TypeMatrixTask task = firstMorsel ? initialTask : queues[worker].poll();
 					firstMorsel = false;
 					boolean stolen = false;
@@ -1326,10 +1327,11 @@ final class LmdbNativeParallelKernelAggregate {
 		}
 
 		void publish(PartialBatch batch, Runnable cancellationPoll) throws InterruptedException {
+			LmdbNativeWorkScheduler.checkpoint();
 			cancellationPoll.run();
 			// Each producer can have only one outstanding batch, including any batch being merged.
 			ready.add(batch);
-			while (!batch.consumed.tryAcquire(10L, TimeUnit.MILLISECONDS)) {
+			while (!NativeWorkerWaits.tryAcquire(batch.consumed, 10L, TimeUnit.MILLISECONDS)) {
 				cancellationPoll.run();
 			}
 		}
@@ -1351,7 +1353,7 @@ final class LmdbNativeParallelKernelAggregate {
 					DistinctPhase distinct = new DistinctPhase(cancellation)) {
 				while (!peerStop.get()) {
 					cancellationPoll.run();
-					PartialBatch batch = ready.poll(10L, TimeUnit.MILLISECONDS);
+					PartialBatch batch = NativeWorkerWaits.poll(ready, 10L, TimeUnit.MILLISECONDS);
 					if (batch == PRODUCERS_FINISHED) {
 						NativeExecutionPhaseEvent.mark("exchange-producers-finished", cancellation, "OBSERVED");
 						break;
@@ -2048,7 +2050,8 @@ final class LmdbNativeParallelKernelAggregate {
 			LmdbNativeKernelPartitions.PartitionPlan partitionPlan,
 			LmdbNativeKernelBindings.BoundDomains domains, long rootKeys, LmdbRootScanPartition[] scanPartitions,
 			NativeLmdbQuerySource.ParallelSource[] sources, int threads, RowState row,
-			NativeGroupIteration emitter, Supplier<JaninoKernel> kernelFactory, ExecutorService workerExecutor) {
+			NativeGroupIteration emitter, Supplier<JaninoKernel> kernelFactory, ExecutorService workerExecutor,
+			LmdbNativeParallelPipelines.TaskReservation reservation) {
 		// One work queue either way: flattened physical page/root windows over an adjacency or wildcard, key-domain
 		// windows, or planned scan ranges. PartitionPlan retains one descriptor per plane; workers map each morsel to
 		// its
@@ -2137,7 +2140,7 @@ final class LmdbNativeParallelKernelAggregate {
 				NativeLmdbQuerySource.ParallelSource source = sources[w];
 				PartialMemory memory = workerMemory[worker];
 				try {
-					var replayContext = NativeExecutionContext.captureWorkerContext();
+					var replayContext = NativeExecutionContext.captureWorkerContext(reservation, emitter.cancellation);
 					futures.add(workerExecutor.submit(() -> {
 						try (var noSpill = NativeExecutionContext.refuseAggregateSpill();
 								var dictionaryReader = source.openWorkerDictionaryReader();
@@ -2322,7 +2325,7 @@ final class LmdbNativeParallelKernelAggregate {
 		for (Future<?> future : futures) {
 			while (true) {
 				try {
-					future.get();
+					NativeWorkerWaits.get(future);
 					break;
 				} catch (InterruptedException problem) {
 					interrupted = true;
@@ -2821,6 +2824,7 @@ final class LmdbNativeParallelKernelAggregate {
 			}
 			boolean initial = true;
 			while (failure.get() == null) {
+				LmdbNativeWorkScheduler.checkpoint();
 				// One queue item is a flattened page/root window, a key-domain window, or one planned scan range. A
 				// flattened morsel may cross predicate planes; each segment gets its own kernel binding so a page
 				// window
@@ -3957,7 +3961,7 @@ final class LmdbNativeParallelKernelAggregate {
 			}
 			workersStarted.incrementAndGet();
 			finishStartup(worker);
-			start.await();
+			NativeWorkerWaits.await(start);
 		}
 
 		/** Each slot is worker-confined; an activation failure must arrive without reporting runnable work. */
@@ -3995,7 +3999,7 @@ final class LmdbNativeParallelKernelAggregate {
 			}
 			boolean interrupted = false;
 			try {
-				ready.await();
+				NativeWorkerWaits.await(ready);
 			} catch (InterruptedException problem) {
 				interrupted = true;
 				peerStop.set(true);

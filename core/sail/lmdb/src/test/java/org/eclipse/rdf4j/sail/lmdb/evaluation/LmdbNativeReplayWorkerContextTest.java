@@ -136,128 +136,131 @@ class LmdbNativeReplayWorkerContextTest {
 	@ParameterizedTest
 	@EnumSource(Dispatch.class)
 	void nativeDispatchCarriesReplayOwnershipAndRestoresExecutorContext(Dispatch dispatch) throws Exception {
-		Thread consumer = Thread.currentThread();
-		Object queryOwner = new Object();
-		AtomicInteger prepared = new AtomicInteger();
-		AtomicInteger checkpoints = new AtomicInteger();
-		AtomicInteger captures = new AtomicInteger();
-		AtomicInteger activations = new AtomicInteger();
-		AtomicInteger releases = new AtomicInteger();
-		AtomicInteger workerCalls = new AtomicInteger();
-		AtomicInteger missingContext = new AtomicInteger();
-		Set<Thread> workers = ConcurrentHashMap.newKeySet();
-		RuntimeException injected = new IllegalStateException("actual native worker failed");
-		AtomicBoolean throwOnce = new AtomicBoolean(dispatch.failure);
-		Value marker = repository.getValueFactory().createIRI(EX + "prepared");
-		Consumer<Value> initializer = value -> {
-			if (value == marker) {
-				prepared.incrementAndGet();
-			}
-		};
-		Map<Thread, Sentinel> sentinels = new ConcurrentHashMap<>();
-		ThreadPoolExecutor pool = (ThreadPoolExecutor) LmdbNativeParallelPipelines.pool();
-		List<NativeLmdbQuerySource.ParallelSource> opened = new ArrayList<>();
-		try {
-			visitAllWorkers(pool, thread -> sentinels.put(thread, new Sentinel()));
-			try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store);
-					AutoCloseable cleanup = () -> {
-						for (var sibling : opened) {
-							sibling.close();
+		try (var executorScope = NativeParallelTestExecutor.install()) {
+			Thread consumer = Thread.currentThread();
+			Object queryOwner = new Object();
+			AtomicInteger prepared = new AtomicInteger();
+			AtomicInteger checkpoints = new AtomicInteger();
+			AtomicInteger captures = new AtomicInteger();
+			AtomicInteger activations = new AtomicInteger();
+			AtomicInteger releases = new AtomicInteger();
+			AtomicInteger workerCalls = new AtomicInteger();
+			AtomicInteger missingContext = new AtomicInteger();
+			Set<Thread> workers = ConcurrentHashMap.newKeySet();
+			RuntimeException injected = new IllegalStateException("actual native worker failed");
+			AtomicBoolean throwOnce = new AtomicBoolean(dispatch.failure);
+			Value marker = repository.getValueFactory().createIRI(EX + "prepared");
+			Consumer<Value> initializer = value -> {
+				if (value == marker) {
+					prepared.incrementAndGet();
+				}
+			};
+			Map<Thread, Sentinel> sentinels = new ConcurrentHashMap<>();
+			ThreadPoolExecutor pool = (ThreadPoolExecutor) LmdbNativeParallelPipelines.pool();
+			List<NativeLmdbQuerySource.ParallelSource> opened = new ArrayList<>();
+			try {
+				visitAllWorkers(pool, thread -> sentinels.put(thread, new Sentinel()));
+				try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store);
+						AutoCloseable cleanup = () -> {
+							for (var sibling : opened) {
+								sibling.close();
+							}
+						}) {
+					NativeLmdbQuerySource source = new ObservedSource((NativeLmdbQuerySource) dataset, () -> {
+						if (Thread.currentThread() == consumer) {
+							return;
 						}
-					}) {
-				NativeLmdbQuerySource source = new ObservedSource((NativeLmdbQuerySource) dataset, () -> {
-					if (Thread.currentThread() == consumer) {
-						return;
-					}
-					workers.add(Thread.currentThread());
-					workerCalls.incrementAndGet();
-					if (OWNER.get() != queryOwner
-							|| QueryExecutionContext.getExternalValueInitializer() != initializer) {
-						missingContext.incrementAndGet();
-					}
-					QueryExecutionContext.initializeExternalValue(marker);
-					QueryExecutionContext.checkpointReplaySafepoint();
-					if (throwOnce.compareAndSet(true, false)) {
-						throw injected;
-					}
-				}, opened);
-				String query = dispatch.grouped ? "SELECT (COUNT(?o) AS ?count) WHERE { " + PATTERNS + " }"
-						: "SELECT ?s ?o WHERE { " + PATTERNS + " }";
-				// the test is about the parallel workers' replay ownership, so the parallel operators are forced:
-				// on a fixture this small the measured selector prices the serial paths below them. The strategy
-				// reads the forced name when it is constructed, so the context is set first.
-				SlowQueryContextHolder.SlowQueryContext previousContext = SlowQueryContextHolder.set(query,
-						Query.QueryType.TUPLE, dispatch.grouped ? "parallelAggregation" : "parallelPipelines");
-				var strategy = new LmdbNativeEvaluationStrategy(
-						new SailDatasetTripleTermSource(repository.getValueFactory(), dataset),
-						null, null, 0L, new EvaluationStatistics(), false);
-				var root = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null).getTupleExpr();
-				var compiled = LmdbNativeAggregateCompiler.compileRoot(root,
-						new QueryEvaluationContext.Minimal((Dataset) null), strategy, source);
-				assertThat(compiled.isSupported()).as("actual native root: %s", compiled.reason()).isTrue();
-				long before = runs(dispatch);
-				Throwable failure = null;
-				List<BindingSet> rows = new ArrayList<>();
-				try (var initializerScope = QueryExecutionContext.activateExternalValueInitializer(initializer);
-						var replayScope = QueryExecutionContext.activateReplaySafepoint(checkpoints::incrementAndGet,
-								() -> {
-									captures.incrementAndGet();
-									return () -> {
-										Object old = OWNER.get();
-										OWNER.set(queryOwner);
-										activations.incrementAndGet();
-										AtomicBoolean active = new AtomicBoolean(true);
+						workers.add(Thread.currentThread());
+						workerCalls.incrementAndGet();
+						if (OWNER.get() != queryOwner
+								|| QueryExecutionContext.getExternalValueInitializer() != initializer) {
+							missingContext.incrementAndGet();
+						}
+						QueryExecutionContext.initializeExternalValue(marker);
+						QueryExecutionContext.checkpointReplaySafepoint();
+						if (throwOnce.compareAndSet(true, false)) {
+							throw injected;
+						}
+					}, opened);
+					String query = dispatch.grouped ? "SELECT (COUNT(?o) AS ?count) WHERE { " + PATTERNS + " }"
+							: "SELECT ?s ?o WHERE { " + PATTERNS + " }";
+					// the test is about the parallel workers' replay ownership, so the parallel operators are forced:
+					// on a fixture this small the measured selector prices the serial paths below them. The strategy
+					// reads the forced name when it is constructed, so the context is set first.
+					SlowQueryContextHolder.SlowQueryContext previousContext = SlowQueryContextHolder.set(query,
+							Query.QueryType.TUPLE, dispatch.grouped ? "parallelAggregation" : "parallelPipelines");
+					var strategy = new LmdbNativeEvaluationStrategy(
+							new SailDatasetTripleTermSource(repository.getValueFactory(), dataset),
+							null, null, 0L, new EvaluationStatistics(), false);
+					var root = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null).getTupleExpr();
+					var compiled = LmdbNativeAggregateCompiler.compileRoot(root,
+							new QueryEvaluationContext.Minimal((Dataset) null), strategy, source);
+					assertThat(compiled.isSupported()).as("actual native root: %s", compiled.reason()).isTrue();
+					long before = runs(dispatch);
+					Throwable failure = null;
+					List<BindingSet> rows = new ArrayList<>();
+					try (var initializerScope = QueryExecutionContext.activateExternalValueInitializer(initializer);
+							var replayScope = QueryExecutionContext.activateReplaySafepoint(
+									checkpoints::incrementAndGet,
+									() -> {
+										captures.incrementAndGet();
 										return () -> {
-											assertThat(active.compareAndSet(true, false)).isTrue();
-											OWNER.set(old);
-											releases.incrementAndGet();
+											Object old = OWNER.get();
+											OWNER.set(queryOwner);
+											activations.incrementAndGet();
+											AtomicBoolean active = new AtomicBoolean(true);
+											return () -> {
+												assertThat(active.compareAndSet(true, false)).isTrue();
+												OWNER.set(old);
+												releases.incrementAndGet();
+											};
 										};
-									};
-								});
-						var result = compiled.step().evaluate(EmptyBindingSet.getInstance())) {
-					while (result.hasNext()) {
-						rows.add(result.next());
+									});
+							var result = compiled.step().evaluate(EmptyBindingSet.getInstance())) {
+						while (result.hasNext()) {
+							rows.add(result.next());
+						}
+					} catch (Throwable problem) {
+						failure = problem;
+					} finally {
+						SlowQueryContextHolder.restore(previousContext);
 					}
-				} catch (Throwable problem) {
-					failure = problem;
-				} finally {
-					SlowQueryContextHolder.restore(previousContext);
-				}
-				assertThat(workerCalls.get()).as("production dispatch (failure=%s, row rejection=%s)", failure,
-						LmdbNativeParallelPipelines.LAST_REJECTION.get()).isPositive();
-				assertThat(workers).doesNotContain(consumer);
-				if (dispatch.failure) {
-					assertThat(contains(failure, injected)).as("injected worker error must escape, got %s", failure)
-							.isTrue();
-				} else {
-					assertThat(failure).isNull();
-					assertThat(runs(dispatch)).isGreaterThan(before);
-					if (dispatch.grouped) {
-						assertThat(rows).hasSize(1);
-						assertThat(((Literal) rows.getFirst().getValue("count")).longValue()).isEqualTo(240);
+					assertThat(workerCalls.get()).as("production dispatch (failure=%s, row rejection=%s)", failure,
+							LmdbNativeParallelPipelines.LAST_REJECTION.get()).isPositive();
+					assertThat(workers).doesNotContain(consumer);
+					if (dispatch.failure) {
+						assertThat(contains(failure, injected)).as("injected worker error must escape, got %s", failure)
+								.isTrue();
 					} else {
-						assertThat(rows).hasSize(240);
-						for (BindingSet row : rows) {
-							assertThat(row.getValue("o").stringValue())
-									.isEqualTo(row.getValue("s").stringValue().replace(EX + "s", EX + "o"));
+						assertThat(failure).isNull();
+						assertThat(runs(dispatch)).isGreaterThan(before);
+						if (dispatch.grouped) {
+							assertThat(rows).hasSize(1);
+							assertThat(((Literal) rows.getFirst().getValue("count")).longValue()).isEqualTo(240);
+						} else {
+							assertThat(rows).hasSize(240);
+							for (BindingSet row : rows) {
+								assertThat(row.getValue("o").stringValue())
+										.isEqualTo(row.getValue("s").stringValue().replace(EX + "s", EX + "o"));
+							}
 						}
 					}
+					assertThat(missingContext.get()).as("worker external preparation and read-attempt owner")
+							.isZero();
+					assertThat(prepared.get()).isEqualTo(workerCalls.get());
+					assertThat(checkpoints.get()).isGreaterThanOrEqualTo(workerCalls.get());
+					assertThat(captures.get()).isPositive();
+					assertThat(activations.get()).isPositive().isEqualTo(releases.get());
 				}
-				assertThat(missingContext.get()).as("worker external preparation and read-attempt owner")
-						.isZero();
-				assertThat(prepared.get()).isEqualTo(workerCalls.get());
-				assertThat(checkpoints.get()).isGreaterThanOrEqualTo(workerCalls.get());
-				assertThat(captures.get()).isPositive();
-				assertThat(activations.get()).isPositive().isEqualTo(releases.get());
+			} finally {
+				visitAllWorkers(pool, thread -> {
+					Sentinel sentinel = sentinels.remove(thread);
+					if (sentinel != null) {
+						sentinel.verifyAndClose();
+					}
+				});
+				assertThat(sentinels).as("every primed executor thread must be restored and cleaned").isEmpty();
 			}
-		} finally {
-			visitAllWorkers(pool, thread -> {
-				Sentinel sentinel = sentinels.remove(thread);
-				if (sentinel != null) {
-					sentinel.verifyAndClose();
-				}
-			});
-			assertThat(sentinels).as("every primed executor thread must be restored and cleaned").isEmpty();
 		}
 	}
 

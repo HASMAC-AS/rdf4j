@@ -13843,18 +13843,14 @@ class LmdbSailStore implements SailStore {
 		throw new IllegalArgumentException("Unsupported RDF value: " + type.getName());
 	}
 
-	/** Holds the transaction-manager read lock until every source in one parallel snapshot family has closed. */
+	/** Retains one paired read view and exact adjacency generation until every sibling has closed. */
 	private final class ParallelSnapshotLease {
 
-		private final StampedLongAdderLockManager lockManager;
 		private final ReadView readView;
 		private final LmdbAdjacencyReadView adjacencyView;
-		private final long readStamp;
 		private final AtomicInteger references = new AtomicInteger(1);
 
-		private ParallelSnapshotLease(StampedLongAdderLockManager lockManager, long readStamp, ReadView readView,
-				LmdbAdjacencyReadView adjacencyView) {
-			this.lockManager = lockManager;
+		private ParallelSnapshotLease(ReadView readView, LmdbAdjacencyReadView adjacencyView) {
 			this.adjacencyView = adjacencyView;
 			this.readView = readView.retain();
 			if (adjacencyView != null) {
@@ -13871,7 +13867,6 @@ class LmdbSailStore implements SailStore {
 					throw failure;
 				}
 			}
-			this.readStamp = readStamp;
 		}
 
 		private void retain() {
@@ -13890,15 +13885,11 @@ class LmdbSailStore implements SailStore {
 			int remaining = references.decrementAndGet();
 			if (remaining == 0) {
 				try {
-					try {
-						if (adjacencyView != null) {
-							adjacencyView.releaseLease();
-						}
-					} finally {
-						readView.close();
+					if (adjacencyView != null) {
+						adjacencyView.releaseLease();
 					}
 				} finally {
-					lockManager.unlockRead(readStamp);
+					readView.close();
 				}
 			} else if (remaining < 0) {
 				references.incrementAndGet();
@@ -14266,10 +14257,32 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public void close() {
 			if (closed.compareAndSet(false, true)) {
+				boolean interrupted = false;
 				try {
-					txn.close();
+					long stamp;
+					while (true) {
+						try {
+							stamp = txn.lockManager().readLock();
+							break;
+						} catch (InterruptedException e) {
+							interrupted = true;
+						}
+					}
+					try {
+						// Cursor and transaction cleanup are native operations too. Finish them before releasing
+						// paired dictionary ownership, even when cancellation interrupted this worker.
+						txn.close();
+					} finally {
+						txn.lockManager().unlockRead(stamp);
+					}
 				} finally {
-					lease.release();
+					try {
+						lease.release();
+					} finally {
+						if (interrupted) {
+							Thread.currentThread().interrupt();
+						}
+					}
 				}
 			}
 		}
@@ -17675,11 +17688,13 @@ class LmdbSailStore implements SailStore {
 						// for siblings, even if a later writer makes fresh adjacency admission unavailable.
 						LmdbAdjacencyReadView retainedAdjacency = count != 0 && adjacencyEligible
 								&& adjacencyView != null && adjacencyView.isExact() ? adjacencyView : null;
-						lease = new ParallelSnapshotLease(txnLockManager, txnStamp, readView, retainedAdjacency);
+						lease = new ParallelSnapshotLease(readView, retainedAdjacency);
 						pending = new ParallelSnapshotSource[count];
 						admitted = count == 0 ? new Txn[0]
 								: reservation.openPinnedFamilyUnderReadLock(txn::snapshotRevision);
-						// The lease keeps commits, reset, and map-resize renewals out until the final sibling closes.
+						// The admission barrier makes snapshot matching atomic with commit/reset/map growth. Pinned
+						// siblings keep their native snapshot across ordinary commits; each later native operation
+						// takes its own barrier and rejects forced map-growth invalidation instead of renewing.
 						// Refuse instead of mixing a stale original dataset with newly opened worker transactions.
 						for (int i = 0; i < count; i++) {
 							Txn siblingTxn = admitted[i];
@@ -17735,11 +17750,11 @@ class LmdbSailStore implements SailStore {
 						try {
 							if (lease != null) {
 								lease.release();
-							} else {
-								txnLockManager.unlockRead(txnStamp);
 							}
 						} catch (RuntimeException | Error closeFailure) {
 							failure = addParallelSnapshotFailure(failure, closeFailure);
+						} finally {
+							txnLockManager.unlockRead(txnStamp);
 						}
 						if (primaryFailure == null) {
 							throwParallelSnapshotFailure(failure);

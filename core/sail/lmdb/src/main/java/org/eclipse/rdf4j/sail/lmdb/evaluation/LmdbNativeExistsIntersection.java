@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -363,42 +364,59 @@ final class LmdbNativeExistsIntersection {
 					splits[uniqueSplits++] = value;
 				}
 			}
-			splits = uniqueSplits == splits.length ? splits : java.util.Arrays.copyOf(splits, uniqueSplits);
-			NativeLmdbQuerySource.ParallelSource[] sources = source.openParallelSources(splits.length + 1);
-			if (sources == null || sources.length < splits.length + 1) {
+			long[] rangeSplits = uniqueSplits == splits.length ? splits : java.util.Arrays.copyOf(splits, uniqueSplits);
+			int ranges = rangeSplits.length + 1;
+			// Split planners return boundaries, not worker counts. Share every range across only admitted sources.
+			int workers = Math.min(reservation.grantedWorkers(), ranges);
+			NativeCancellationToken workerCancellation = new NativeCancellationToken(cancellation);
+			CursorCancellation workerOwner = NativeLmdbQuerySource.captureCursorCancellation(workerCancellation);
+			List<Future<RootIntersectionResult>> futures = new ArrayList<>(workers);
+			AtomicInteger nextRange = new AtomicInteger();
+			NativeLmdbQuerySource.ParallelSource[] sources = source.openParallelSources(workers);
+			if (sources == null || sources.length != workers) {
 				closeAll(sources);
 				return null;
 			}
+			Throwable workerFailure = null;
 			try {
-				int ranges = splits.length + 1;
-				NativeCancellationToken workerCancellation = new NativeCancellationToken(cancellation);
-				CursorCancellation workerOwner = NativeLmdbQuerySource.captureCursorCancellation(workerCancellation);
-				List<Future<RootIntersectionResult>> futures = new ArrayList<>(ranges);
-				for (int i = 0; i < ranges; i++) {
-					long lo = i == 0 ? 0L : splits[i - 1];
-					long hi = i == splits.length ? Long.MAX_VALUE : splits[i];
+				for (int i = 0; i < workers; i++) {
 					NativeLmdbQuerySource workerSource = sources[i];
 					boolean adjacencyWorker = adjacency;
-					var replayContext = NativeExecutionContext.captureWorkerContext();
+					var replayContext = NativeExecutionContext.captureWorkerContext(reservation, workerCancellation);
 					futures.add(LmdbNativeParallelPipelines.pool()
 							.submit(() -> {
 								try (var replayScope = replayContext.activate()) {
 									CursorCancellation scanCancellation = workerOwner.forWorker();
-									return adjacencyWorker
-											? mergeAdjacencyRange(workerSource, lo, hi, workerCancellation,
-													scanCancellation)
-											: new RootIntersectionResult(
-													mergeRange(workerSource, outerSubj, outerPred, outerObj,
-															outerContext, lo,
-															hi, scanCancellation),
-													0L);
+									long count = 0L;
+									long rootsVisited = 0L;
+									for (int range = nextRange.getAndIncrement(); range < ranges; range = nextRange
+											.getAndIncrement()) {
+										LmdbNativeWorkScheduler.checkpoint();
+										workerCancellation.check();
+										long lo = range == 0 ? 0L : rangeSplits[range - 1];
+										long hi = range == rangeSplits.length ? Long.MAX_VALUE : rangeSplits[range];
+										if (adjacencyWorker) {
+											RootIntersectionResult result = mergeAdjacencyRange(workerSource, lo, hi,
+													workerCancellation, scanCancellation);
+											count += result.count;
+											rootsVisited += result.rootsVisited;
+										} else {
+											count += mergeRange(workerSource, outerSubj, outerPred, outerObj,
+													outerContext,
+													lo, hi, scanCancellation);
+										}
+									}
+									return new RootIntersectionResult(count, rootsVisited);
+								} catch (IOException | RuntimeException | Error failure) {
+									workerCancellation.requestCancellation();
+									throw failure;
 								}
 							}));
 				}
 				long total = 0;
 				long rootsVisited = 0L;
 				for (Future<RootIntersectionResult> future : futures) {
-					RootIntersectionResult result = future.get();
+					RootIntersectionResult result = NativeStructuralWorkers.await(future, workerCancellation);
 					total += result.count;
 					rootsVisited += result.rootsVisited;
 				}
@@ -412,17 +430,20 @@ final class LmdbNativeExistsIntersection {
 				return total;
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
-				throw new QueryEvaluationException(e);
+				workerFailure = new QueryEvaluationException(e);
+				throw (QueryEvaluationException) workerFailure;
 			} catch (ExecutionException e) {
-				if (e.getCause() instanceof Error) {
-					throw (Error) e.getCause();
-				}
-				if (e.getCause() instanceof RuntimeException) {
-					throw (RuntimeException) e.getCause();
-				}
-				throw new QueryEvaluationException(e.getCause());
+				workerFailure = e.getCause() == null ? e : e.getCause();
+				NativeStructuralWorkers.rethrow(workerFailure);
+				throw new AssertionError("unreachable");
+			} catch (RuntimeException | Error failure) {
+				workerFailure = failure;
+				throw failure;
 			} finally {
-				closeAll(sources);
+				Throwable retained = NativeStructuralWorkers.drain(futures, sources, workerCancellation, workerFailure);
+				if (retained != workerFailure) {
+					NativeStructuralWorkers.rethrow(retained);
+				}
 			}
 		} catch (IOException e) {
 			throw new QueryEvaluationException(e);

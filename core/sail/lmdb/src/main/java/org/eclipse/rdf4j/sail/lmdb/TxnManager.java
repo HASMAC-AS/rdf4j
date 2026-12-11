@@ -1316,6 +1316,8 @@ final class TxnManager {
 		private final boolean owned;
 		/** Accessed under this transaction's monitor. Foreign transactions own their own cursors. */
 		final ReadCursorPool recordCursors;
+		/** Virtual workers reuse one SPO cache per source; recordCursors owns its native handle. */
+		TripleStore.SpoExistenceCursor spoExistenceCursor;
 		/** The admission semaphore for this lease; may change when this transaction is recycled. */
 		private Semaphore readerPermit;
 		private final Pool valuePool = pools[POOL_ROTATION.getAndIncrement() & (CACHED_POOLS - 1)];
@@ -1736,6 +1738,7 @@ final class TxnManager {
 		 */
 		private boolean release() {
 			recordCursors.closeAll();
+			spoExistenceCursor = null;
 			switch (mode) {
 			case RESET:
 				// keep the LMDB reader (and stay tracked in `open`) for reuse, but hand back the permit
@@ -1771,6 +1774,7 @@ final class TxnManager {
 		private synchronized void abortAndMarkClosed() {
 			try {
 				recordCursors.closeAll();
+				spoExistenceCursor = null;
 				releaseSpares();
 				if (!closed) {
 					mdb_txn_abort(txn);

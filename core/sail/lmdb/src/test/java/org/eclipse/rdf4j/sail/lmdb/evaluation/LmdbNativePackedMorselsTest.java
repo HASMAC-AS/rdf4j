@@ -255,7 +255,10 @@ class LmdbNativePackedMorselsTest {
 	}
 
 	@Test
-	void exhaustedTaskBudgetDeclinesBothPackedMorselQuotes() throws Exception {
+	void exhaustedContextBudgetDeclinesBothPackedMorselQuotes() throws Exception {
+		previous.put("rdf4j.lmdb.parallel.maxWorkerContexts",
+				System.getProperty("rdf4j.lmdb.parallel.maxWorkerContexts"));
+		System.setProperty("rdf4j.lmdb.parallel.maxWorkerContexts", "4");
 		try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
 			var source = (NativeLmdbQuerySource) dataset;
 			var layout = new NativeSlotLayout(Map.of("s", 0, "p", 1, "q", 2), null);
@@ -465,27 +468,29 @@ class LmdbNativePackedMorselsTest {
 	@Test
 	void workerTasksQueuedBehindOneAnotherOnOnePoolThreadPublishOneInputLifetime(@TempDir Path recordingDirectory)
 			throws Exception {
-		// A warm pool hands a worker task to whichever thread is free. With one free thread, every worker of the
-		// query runs there in turn; the first drains all jobs and the later ones find no work left.
-		ExecutorService pool = LmdbNativeParallelPipelines.pool();
-		int occupied = LmdbNativeParallelPipelines.MAX_POOL_TASKS - 1;
-		CountDownLatch busy = new CountDownLatch(occupied);
-		CountDownLatch release = new CountDownLatch(1);
-		try {
-			for (int i = 0; i < occupied; i++) {
-				pool.execute(() -> {
-					busy.countDown();
-					try {
-						release.await();
-					} catch (InterruptedException e) {
-						Thread.currentThread().interrupt();
-					}
-				});
+		try (var executorScope = NativeParallelTestExecutor.install()) {
+			// A warm pool hands a worker task to whichever thread is free. With one free thread, every worker of the
+			// query runs there in turn; the first drains all jobs and the later ones find no work left.
+			ExecutorService pool = LmdbNativeParallelPipelines.pool();
+			int occupied = LmdbNativeParallelPipelines.MAX_POOL_TASKS - 1;
+			CountDownLatch busy = new CountDownLatch(occupied);
+			CountDownLatch release = new CountDownLatch(1);
+			try {
+				for (int i = 0; i < occupied; i++) {
+					pool.execute(() -> {
+						busy.countDown();
+						try {
+							release.await();
+						} catch (InterruptedException e) {
+							Thread.currentThread().interrupt();
+						}
+					});
+				}
+				assertTrue(busy.await(30, TimeUnit.SECONDS), "all but one pool thread are busy");
+				packedWorkersCoalesceInputPhasesAcrossAllTheirMorsels(recordingDirectory);
+			} finally {
+				release.countDown();
 			}
-			assertTrue(busy.await(30, TimeUnit.SECONDS), "all but one pool thread are busy");
-			packedWorkersCoalesceInputPhasesAcrossAllTheirMorsels(recordingDirectory);
-		} finally {
-			release.countDown();
 		}
 	}
 

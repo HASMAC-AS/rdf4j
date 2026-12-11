@@ -36,15 +36,22 @@ final class LmdbNativeMorselExecutor<T> implements AutoCloseable {
 	private final ArrayBlockingQueue<T> output;
 	private final NativeExecutionContext.WorkerTasks finished;
 	private final int workers;
+	private final LmdbNativeParallelPipelines.TaskReservation reservation;
 	private volatile Throwable failure;
 	private boolean started;
 	private boolean closed;
 	private boolean reported;
 
 	LmdbNativeMorselExecutor(int workers, int queueCapacity, NativeCancellationToken parent) {
+		this(workers, queueCapacity, parent, null);
+	}
+
+	LmdbNativeMorselExecutor(int workers, int queueCapacity, NativeCancellationToken parent,
+			LmdbNativeParallelPipelines.TaskReservation reservation) {
 		if (workers < 1 || queueCapacity < 1)
 			throw new IllegalArgumentException("invalid parallel exchange dimensions");
 		this.workers = workers;
+		this.reservation = reservation;
 		output = new ArrayBlockingQueue<>(queueCapacity);
 		finished = new NativeExecutionContext.WorkerTasks(workers);
 		cancellation = new NativeCancellationToken(Objects.requireNonNull(parent, "parent"));
@@ -61,7 +68,7 @@ final class LmdbNativeMorselExecutor<T> implements AutoCloseable {
 		try {
 			for (; submitted < workers; submitted++) {
 				int index = submitted;
-				var replayContext = NativeExecutionContext.captureWorkerContext();
+				var replayContext = NativeExecutionContext.captureWorkerContext(reservation, cancellation);
 				executor.execute(() -> {
 					try (var worker = finished.enter(() -> {
 					}, this::fail)) {
@@ -123,8 +130,9 @@ final class LmdbNativeMorselExecutor<T> implements AutoCloseable {
 	/** Backpressure also observes early close; a full queue cannot prevent worker shutdown. */
 	boolean emit(T batch) throws InterruptedException {
 		Objects.requireNonNull(batch, "batch");
+		LmdbNativeWorkScheduler.checkpoint();
 		while (!stopped()) {
-			if (output.offer(batch, 10L, TimeUnit.MILLISECONDS))
+			if (NativeWorkerWaits.offer(output, batch, 10L, TimeUnit.MILLISECONDS))
 				return true;
 		}
 		return false;
@@ -149,7 +157,7 @@ final class LmdbNativeMorselExecutor<T> implements AutoCloseable {
 				return output.poll();
 			}
 			try {
-				batch = output.poll(10L, TimeUnit.MILLISECONDS);
+				batch = NativeWorkerWaits.poll(output, 10L, TimeUnit.MILLISECONDS);
 				if (batch != null)
 					return batch;
 			} catch (InterruptedException interrupted) {

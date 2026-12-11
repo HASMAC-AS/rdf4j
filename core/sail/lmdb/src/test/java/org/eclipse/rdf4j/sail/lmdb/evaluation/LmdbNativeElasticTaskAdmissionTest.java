@@ -25,12 +25,15 @@ import org.junit.jupiter.api.Test;
 class LmdbNativeElasticTaskAdmissionTest {
 
 	private static final String MAX_TASKS_FLAG = "rdf4j.lmdb.parallel.maxTasks";
+	private static final String MAX_CONTEXTS_FLAG = "rdf4j.lmdb.parallel.maxWorkerContexts";
 
 	@Test
 	void elasticReservationGrantsLargestCompleteGroupForMode() {
 		String previous = System.getProperty(MAX_TASKS_FLAG);
+		String previousContexts = System.getProperty(MAX_CONTEXTS_FLAG);
 		try {
 			System.setProperty(MAX_TASKS_FLAG, "5");
+			System.setProperty(MAX_CONTEXTS_FLAG, "5");
 
 			try (LmdbNativeParallelPipelines.TaskReservation first = LmdbNativeParallelPipelines
 					.tryReserveTasks(false, 4)) {
@@ -56,15 +59,22 @@ class LmdbNativeElasticTaskAdmissionTest {
 			} else {
 				System.setProperty(MAX_TASKS_FLAG, previous);
 			}
+			if (previousContexts == null) {
+				System.clearProperty(MAX_CONTEXTS_FLAG);
+			} else {
+				System.setProperty(MAX_CONTEXTS_FLAG, previousContexts);
+			}
 		}
 	}
 
 	@Test
 	void simultaneousRangeRequestsBothReceiveNonzeroWorkerGrants() throws Exception {
 		String previous = System.getProperty(MAX_TASKS_FLAG);
+		String previousContexts = System.getProperty(MAX_CONTEXTS_FLAG);
 		ExecutorService executor = Executors.newFixedThreadPool(2);
 		try {
 			System.setProperty(MAX_TASKS_FLAG, "5");
+			System.setProperty(MAX_CONTEXTS_FLAG, "5");
 			CountDownLatch start = new CountDownLatch(1);
 			CountDownLatch acquired = new CountDownLatch(2);
 			CountDownLatch release = new CountDownLatch(1);
@@ -81,6 +91,11 @@ class LmdbNativeElasticTaskAdmissionTest {
 				System.clearProperty(MAX_TASKS_FLAG);
 			} else {
 				System.setProperty(MAX_TASKS_FLAG, previous);
+			}
+			if (previousContexts == null) {
+				System.clearProperty(MAX_CONTEXTS_FLAG);
+			} else {
+				System.setProperty(MAX_CONTEXTS_FLAG, previousContexts);
 			}
 		}
 	}

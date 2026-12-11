@@ -229,8 +229,6 @@ class LmdbNativeOwnedWorkerCancellationRegressionTest {
 			@Override
 			public QueryExecutionContext.Activation activate() {
 				Thread worker = Thread.currentThread();
-				pendingInterruptionOwner.set(owner);
-				worker.interrupt();
 				return () -> {
 					if (Thread.currentThread() == worker) {
 						Thread.interrupted();
@@ -257,6 +255,9 @@ class LmdbNativeOwnedWorkerCancellationRegressionTest {
 		try (QueryExecutionContext.Activation replay = QueryExecutionContext.activateReplaySafepoint(() -> {
 		}, () -> scope)) {
 			cursor.runTask(() -> {
+				// Interrupt active work after CPU admission, so this still exercises failure classification.
+				pendingInterruptionOwner.set(owner);
+				Thread.currentThread().interrupt();
 				assertThat(pendingInterruptionOwner.get()).isSameAs(owner);
 				assertThat(Thread.currentThread().isInterrupted()).isTrue();
 				throw nestedReadFailure;

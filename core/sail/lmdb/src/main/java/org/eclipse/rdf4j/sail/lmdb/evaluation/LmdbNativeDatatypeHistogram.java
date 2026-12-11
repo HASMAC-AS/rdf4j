@@ -731,7 +731,7 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 					NativeStructuralCounts local = new NativeStructuralCounts(workerSource, workerCancellation, 1,
 							false);
 					locals[w] = local;
-					var replayContext = NativeExecutionContext.captureWorkerContext();
+					var replayContext = NativeExecutionContext.captureWorkerContext(reservation, workerCancellation);
 					futures.add(LmdbNativeParallelPipelines.pool().submit(() -> {
 						try (var replayScope = replayContext.activate();
 								NativeExecutionPhaseEvent.Span scan = NativeExecutionPhaseEvent.startDetached("scan",
@@ -744,6 +744,7 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 							LiteralHeaderBatch literalHeaders = new LiteralHeaderBatch(local);
 							Integer range;
 							while ((range = queue.poll()) != null) {
+								LmdbNativeWorkScheduler.checkpoint();
 								workerCancellation.check();
 								long[] lo = range == 0 ? null : splits[range - 1];
 								long[] hi = range == splits.length ? null : splits[range];

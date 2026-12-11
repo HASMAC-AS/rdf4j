@@ -90,6 +90,12 @@ final class NativeCancellationToken implements KernelCancellation.QueryCancellat
 		private static final int STRIDE = 64;
 		private int remaining = 1;
 		private NativeCancellationToken lastOwner;
+		private WorkerScope workerScope;
+
+		/** Retires query and probe counters after this worker's native resources and captured scopes finish. */
+		static WorkerScope enterWorker() {
+			return new WorkerScope();
+		}
 
 		boolean pollDue(NativeCancellationToken owner) {
 			boolean due = pollDue();
@@ -107,6 +113,70 @@ final class NativeCancellationToken implements KernelCancellation.QueryCancellat
 			}
 			remaining = STRIDE;
 			return true;
+		}
+
+		/**
+		 * A virtual thread is normally used by only one worker. Its owner maps must not retain an entry for the rest of
+		 * the query. Registration happens once per counter at cursor creation; the hot polling path is unchanged.
+		 * Nested activations share registrations and release them only after every nested scope has closed.
+		 */
+		static final class WorkerScope implements AutoCloseable {
+			private static final ThreadLocal<WorkerScope> CURRENT = new ThreadLocal<>();
+			private final Thread thread = Thread.currentThread();
+			private final WorkerScope previous;
+			private final WorkerScope root;
+			private Registration registrations;
+			private int references;
+			private boolean closed;
+
+			private WorkerScope() {
+				previous = CURRENT.get();
+				root = previous == null ? this : previous.root;
+				root.references++;
+				CURRENT.set(this);
+			}
+
+			private void retain(ConcurrentHashMap<Long, CursorWork> registry, CursorWork counter) {
+				if (counter.workerScope != root) {
+					root.registrations = new Registration(registry, counter, root.registrations);
+					counter.workerScope = root;
+				}
+			}
+
+			@Override
+			public void close() {
+				if (thread != Thread.currentThread()) {
+					throw new IllegalStateException("native cursor-work scope belongs to a different thread");
+				}
+				if (closed) {
+					return;
+				}
+				closed = true;
+				if (CURRENT.get() == this) {
+					WorkerScope restore = previous;
+					while (restore != null && restore.closed) {
+						restore = restore.previous;
+					}
+					if (restore == null) {
+						CURRENT.remove();
+					} else {
+						CURRENT.set(restore);
+					}
+				}
+				if (--root.references == 0) {
+					Registration retained = root.registrations;
+					root.registrations = null;
+					while (retained != null) {
+						retained.registry.remove(thread.threadId(), retained.counter);
+						retained.counter.workerScope = null;
+						retained = retained.next;
+					}
+				}
+			}
+
+			private record Registration(ConcurrentHashMap<Long, CursorWork> registry, CursorWork counter,
+					Registration next) {
+			}
 		}
 
 		/** The creating thread needs no lookup. Each other worker mutates only its own counter. */
@@ -130,7 +200,12 @@ final class NativeCancellationToken implements KernelCancellation.QueryCancellat
 						}
 					}
 				}
-				return work.computeIfAbsent(workerId, ignored -> new CursorWork());
+				CursorWork counter = work.computeIfAbsent(workerId, ignored -> new CursorWork());
+				WorkerScope scope = WorkerScope.CURRENT.get();
+				if (scope != null && worker == Thread.currentThread()) {
+					scope.retain(work, counter);
+				}
+				return counter;
 			}
 		}
 	}

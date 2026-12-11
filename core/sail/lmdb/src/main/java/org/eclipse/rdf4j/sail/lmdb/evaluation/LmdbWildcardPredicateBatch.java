@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardPhysicalDemand.Demand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardPhysicalDemand.DuplicatePolicy;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardPhysicalDemand.Scope;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.ContextSpan;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.IdCapability;
 import org.slf4j.Logger;
@@ -2238,7 +2239,9 @@ final class LmdbWildcardPredicateBatch {
 			Future<?>[] futures = new Future<?>[helpers];
 			AtomicInteger nextChunk = new AtomicInteger();
 			AtomicReference<Throwable> failure = new AtomicReference<>();
+			NativeCancellationToken workerCancellation = new NativeCancellationToken(row.cancellation);
 			LmdbFusedSipFactorizedRuntime.Session parentSession = LmdbFusedSipFactorizedRuntime.currentOrNull();
+			Throwable primaryFailure = null;
 			admission = WildcardParallelAdmission.ACTIVE_ROUND;
 			try {
 				sources = row.source.openParallelSources(helpers);
@@ -2248,14 +2251,16 @@ final class LmdbWildcardPredicateBatch {
 				}
 				for (int helper = 0; helper < helpers; helper++) {
 					NativeLmdbQuerySource.ParallelSource source = sources[helper];
-					var replayContext = NativeExecutionContext.captureWorkerContext();
+					var replayContext = NativeExecutionContext.captureWorkerContext(reservation, workerCancellation);
 					futures[helper] = LmdbNativeParallelPipelines.pool().submit(() -> {
 						try (var replayScope = replayContext.activate();
+								var cancellationScope = workerCancellation.enter();
 								LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime
 										.inherit(parentSession)) {
-							processHelper(source, nextChunk, chunkCount);
+							processHelper(source, nextChunk, chunkCount, workerCancellation);
 						} catch (Throwable problem) {
 							failure.compareAndSet(null, problem);
+							workerCancellation.requestCancellation();
 						}
 					});
 				}
@@ -2276,13 +2281,28 @@ final class LmdbWildcardPredicateBatch {
 				LAST_PARALLEL_DECLINE.set(null);
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "wildcardParallelRoundsActual", 1L);
 				LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, "wildcardParallelHelperTasksActual", helpers);
+			} catch (Throwable problem) {
+				primaryFailure = problem;
+				failure.compareAndSet(null, problem);
+				workerCancellation.requestCancellation();
+				try {
+					// Submission and coordinator failures must drain every already-accepted native helper too.
+					await(futures, failure);
+				} catch (Throwable joinFailure) {
+					if (joinFailure != problem) {
+						problem.addSuppressed(joinFailure);
+					}
+				}
+				throwFailure(problem);
 			} finally {
-				Throwable cleanup = closeSources(sources, null);
+				Throwable cleanup = closeSources(sources, primaryFailure);
 				reservation.close();
 				admission = admission == WildcardParallelAdmission.STRUCTURAL_REJECTION
 						? admission
 						: WildcardParallelAdmission.ELIGIBLE;
-				throwUnchecked(cleanup);
+				if (cleanup != primaryFailure) {
+					throwUnchecked(cleanup);
+				}
 			}
 		}
 
@@ -2353,6 +2373,7 @@ final class LmdbWildcardPredicateBatch {
 			NativeLmdbQuerySource.WildcardAdjacency coordinatorAdjacency = null;
 			Future<?>[] futures = new Future<?>[helpers];
 			AtomicReference<Throwable> failure = new AtomicReference<>();
+			NativeCancellationToken workerCancellation = new NativeCancellationToken(row.cancellation);
 			LmdbFusedSipFactorizedRuntime.Session parentSession = LmdbFusedSipFactorizedRuntime.currentOrNull();
 			admission = WildcardParallelAdmission.ACTIVE_ROUND;
 			try {
@@ -2369,14 +2390,16 @@ final class LmdbWildcardPredicateBatch {
 				}
 				for (int helper = 0; helper < helpers; helper++) {
 					NativeLmdbQuerySource.ParallelSource source = sources[helper];
-					var replayContext = NativeExecutionContext.captureWorkerContext();
+					var replayContext = NativeExecutionContext.captureWorkerContext(reservation, workerCancellation);
 					futures[helper] = LmdbNativeParallelPipelines.pool().submit(() -> {
 						try (var replayScope = replayContext.activate();
+								var cancellationScope = workerCancellation.enter();
 								LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime
 										.inherit(parentSession)) {
-							processDataHelper(source, round);
+							processDataHelper(source, round, workerCancellation);
 						} catch (Throwable problem) {
 							failure.compareAndSet(null, problem);
+							workerCancellation.requestCancellation();
 						}
 					});
 				}
@@ -2403,6 +2426,7 @@ final class LmdbWildcardPredicateBatch {
 				return true;
 			} catch (Throwable problem) {
 				failure.compareAndSet(null, problem);
+				workerCancellation.requestCancellation();
 				try {
 					await(futures, failure);
 				} catch (Throwable joinFailure) {
@@ -2452,8 +2476,8 @@ final class LmdbWildcardPredicateBatch {
 		}
 
 		private void processHelper(NativeLmdbQuerySource.ParallelSource source, AtomicInteger nextChunk,
-				int chunkCount) throws IOException {
-			RowState workerRow = new RowState(source, row.layout, row.base, row.exactValuesMetrics, row.cancellation);
+				int chunkCount, NativeCancellationToken cancellation) throws IOException {
+			RowState workerRow = new RowState(source, row.layout, row.base, row.exactValuesMetrics, cancellation);
 			workerRow.parallelOwnership = RowState.ParallelOwnership.WILDCARD_HELPER;
 			workerRow.memoryScope = row.memoryScope;
 			workerRow.runtimePlan = row.runtimePlan;
@@ -2472,9 +2496,10 @@ final class LmdbWildcardPredicateBatch {
 			}
 		}
 
-		private void processDataHelper(NativeLmdbQuerySource.ParallelSource source, DataRound round)
+		private void processDataHelper(NativeLmdbQuerySource.ParallelSource source, DataRound round,
+				NativeCancellationToken cancellation)
 				throws IOException {
-			RowState workerRow = new RowState(source, row.layout, row.base, row.exactValuesMetrics, row.cancellation);
+			RowState workerRow = new RowState(source, row.layout, row.base, row.exactValuesMetrics, cancellation);
 			workerRow.parallelOwnership = RowState.ParallelOwnership.WILDCARD_HELPER;
 			workerRow.memoryScope = row.memoryScope;
 			workerRow.runtimePlan = row.runtimePlan;
@@ -2509,6 +2534,7 @@ final class LmdbWildcardPredicateBatch {
 			}
 			for (int chunk = round.nextChunk.getAndIncrement(); chunk < round.chunkCount; chunk = round.nextChunk
 					.getAndIncrement()) {
+				LmdbNativeWorkScheduler.checkpoint();
 				if (localRow.cancellation.isCancellationRequested()) {
 					return;
 				}
@@ -2561,6 +2587,7 @@ final class LmdbWildcardPredicateBatch {
 				AtomicInteger nextChunk, int chunkCount, boolean helper) {
 			ContextSpan contextSpan = new ContextSpan();
 			for (int chunk = nextChunk.getAndIncrement(); chunk < chunkCount; chunk = nextChunk.getAndIncrement()) {
+				LmdbNativeWorkScheduler.checkpoint();
 				if (localRow.cancellation.isCancellationRequested()) {
 					return;
 				}
@@ -2652,7 +2679,7 @@ final class LmdbWildcardPredicateBatch {
 				}
 				for (;;) {
 					try {
-						future.get();
+						NativeWorkerWaits.get(future);
 						break;
 					} catch (InterruptedException problem) {
 						interrupted = true;
@@ -6487,6 +6514,7 @@ final class LmdbWildcardPredicateBatch {
 		private final boolean bySubject;
 		private final boolean storageOnlyNodeAny;
 		private final RowState parentRow;
+		private final NativeCancellationToken workerCancellation;
 		private final int capacity;
 		private final int wordsPerBatch;
 		private final int tileWidth;
@@ -6518,6 +6546,7 @@ final class LmdbWildcardPredicateBatch {
 			this.bySubject = bySubject;
 			this.storageOnlyNodeAny = storageOnlyNodeAny;
 			this.parentRow = parentRow;
+			this.workerCancellation = new NativeCancellationToken(parentRow.cancellation);
 			this.capacity = capacity;
 			this.wordsPerBatch = wordsPerBatch;
 			this.tileWidth = tileWidth;
@@ -6986,7 +7015,7 @@ final class LmdbWildcardPredicateBatch {
 			boolean interrupted = false;
 			while (round.done.getCount() != 0L) {
 				try {
-					if (round.done.await(50L, TimeUnit.MILLISECONDS)) {
+					if (NativeWorkerWaits.await(round.done, 50L, TimeUnit.MILLISECONDS)) {
 						break;
 					}
 				} catch (InterruptedException interruption) {
@@ -7040,11 +7069,13 @@ final class LmdbWildcardPredicateBatch {
 			try {
 				for (int i = 0; i < workers.length; i++) {
 					workers[i].expectedPredicateCount = expectedPredicateCount;
-					workers[i].replayContext = NativeExecutionContext.captureWorkerContext();
+					workers[i].replayContext = NativeExecutionContext.captureWorkerContext(reservation,
+							workerCancellation);
 					futures[i] = LmdbNativeParallelPipelines.pool().submit(workers[i]);
 					submitted++;
 				}
 			} catch (RuntimeException | Error failure) {
+				workerCancellation.requestCancellation();
 				for (int i = submitted; i < workers.length; i++) {
 					try {
 						workers[i].source.close();
@@ -7057,7 +7088,7 @@ final class LmdbWildcardPredicateBatch {
 			boolean interrupted = false;
 			while (ready.getCount() != 0L) {
 				try {
-					if (ready.await(50L, TimeUnit.MILLISECONDS)) {
+					if (NativeWorkerWaits.await(ready, 50L, TimeUnit.MILLISECONDS)) {
 						break;
 					}
 				} catch (InterruptedException interruption) {
@@ -7089,15 +7120,23 @@ final class LmdbWildcardPredicateBatch {
 		}
 
 		private void recordFailure(Throwable failure) {
+			if (failure instanceof KernelQueryCancelledException cancellation
+					&& cancellation.origin() == workerCancellation && failure.getSuppressed().length == 0) {
+				// Local close must also retire workers queued for a startup or round CPU lease. Their owned stop
+				// is not an execution failure; parent/foreign cancellation and cleanup failures remain visible.
+				return;
+			}
 			Throwable primary = terminalFailure.get();
 			if (primary == null && terminalFailure.compareAndSet(null, failure)) {
 				LmdbNativeParallelPipelines.WORKER_FAILURES.incrementAndGet();
+				workerCancellation.requestCancellation();
 				return;
 			}
 			primary = terminalFailure.get();
 			if (primary != failure) {
 				primary.addSuppressed(failure);
 			}
+			workerCancellation.requestCancellation();
 		}
 
 		@Override
@@ -7114,6 +7153,7 @@ final class LmdbWildcardPredicateBatch {
 				return;
 			}
 			closed = true;
+			workerCancellation.requestCancellation();
 			for (int i = 0; i < workers.length; i++) {
 				if (futures[i] != null && !futures[i].isDone()) {
 					workers[i].input.offer(STOP);
@@ -7127,7 +7167,7 @@ final class LmdbWildcardPredicateBatch {
 				}
 				while (true) {
 					try {
-						future.get();
+						NativeWorkerWaits.get(future);
 						break;
 					} catch (InterruptedException interruption) {
 						interrupted = true;
@@ -7217,11 +7257,13 @@ final class LmdbWildcardPredicateBatch {
 			@Override
 			public void run() {
 				boolean readySignalled = false;
-				try (LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime.inherit(parentSession);
+				try (var cancellationScope = workerCancellation.enter();
+						LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime
+								.inherit(parentSession);
 						LmdbNativeProbeDeadline.Scope attempt = LmdbNativeProbeDeadline.inherit(probeDeadline)) {
 					try (var replayScope = replayContext.activate()) {
 						workerRow = new RowState(source, parentRow.layout, parentRow.base, parentRow.exactValuesMetrics,
-								parentRow.cancellation);
+								workerCancellation);
 						workerRow.memoryScope = parentRow.memoryScope;
 						workerRow.runtimePlan = parentRow.runtimePlan;
 						probe = source.newProbe(workerRow.cursorCancellation());
@@ -7233,7 +7275,7 @@ final class LmdbWildcardPredicateBatch {
 					ready.countDown();
 					readySignalled = true;
 					while (true) {
-						Round round = input.take();
+						Round round = NativeWorkerWaits.take(input);
 						if (round == STOP) {
 							return;
 						}
