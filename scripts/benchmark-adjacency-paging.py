@@ -20,7 +20,9 @@ eviction. Cold input alone is NOT evidence of steady-state paging pressure. A
 separate memory limit must also constrain the OS cache for that claim. The
 optional --ballast-mib reserves anonymous resident memory in this driver, with
 explicit headroom checks and no swap assumption; report that method distinctly
-from a cgroup limit. Run it only on a dedicated, otherwise idle machine.
+from a cgroup limit. Prefer a dedicated, otherwise idle host with a visible cgroup
+memory limit. MemAvailable may not reflect hidden limits, so the ballast guard
+cannot guarantee safety on a hosted or shared environment.
 """
 
 import argparse
@@ -93,13 +95,22 @@ def allocate_ballast(megabytes, required_headroom):
     if before["MemAvailable"] * 1024 < amount + required_headroom:
         raise RuntimeError("Refusing ballast: insufficient measured memory headroom")
     ballast = mmap.mmap(-1, amount, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
-    for offset in range(0, amount, mmap.PAGESIZE):
-        ballast[offset] = 1
-    available = proc_fields("/proc/meminfo")["MemAvailable"] * 1024
-    if available < required_headroom:
+    try:
+        chunk_bytes = 64 * MIB
+        for start in range(0, amount, chunk_bytes):
+            end = min(start + chunk_bytes, amount)
+            available = proc_fields("/proc/meminfo")["MemAvailable"] * 1024
+            if available < required_headroom + end - start:
+                raise RuntimeError("Refusing ballast: insufficient headroom during allocation")
+            for offset in range(start, end, mmap.PAGESIZE):
+                ballast[offset] = 1
+        available = proc_fields("/proc/meminfo")["MemAvailable"] * 1024
+        if available < required_headroom:
+            raise RuntimeError("Refusing ballast: actual allocation left insufficient headroom")
+        return ballast
+    except BaseException:
         ballast.close()
-        raise RuntimeError("Refusing ballast: actual allocation left insufficient headroom")
-    return ballast
+        raise
 
 
 def run_sample(args, label, classpath, workers, cache, ordinal):

@@ -1,0 +1,45 @@
+{
+  "baselineCommit": "96d5da70df84e9b8f5f24e481daef43f217b72be",
+  "candidateCommit": "3654e96d2e9c9204e1950262a4d9ae70d8def1a5",
+  "candidateTree": "b288bbef648f2124a118859e5ae535f919c78aec",
+  "sourceSha256": "bd53e150341f56d5ce2068a8a437a9a8e8cee1fdb796e4c8ca8bb9e9054b6dc9",
+  "jdk": "openjdk version \"25.0.5\" 2026-10-20 LTS\nOpenJDK Runtime Environment Temurin-25.0.5+8 (build 25.0.5+8-LTS)\nOpenJDK 64-Bit Server VM Temurin-25.0.5+8 (build 25.0.5+8-LTS, mixed mode, sharing)\n",
+  "compiledTrees": {
+    "baseline": {
+      "sha256": "8271fd298d02a0674a6c0916f31de14ac6600fd371489f65f76c748b0833d355",
+      "fileCount": 2903
+    },
+    "candidate": {
+      "sha256": "41e6ecf968c93fe328fceef7ea8bd43521b765fbe031ce62b0641fd297e9998e",
+      "fileCount": 2913
+    },
+    "harness": {
+      "sha256": "66c1cd11bd668539867da1800d10659ceb71355814c9f26ace4fd52b3a223f41",
+      "fileCount": 2
+    }
+  },
+  "fullFingerprintManifestSha256": "ff4d6c6e8e0e1c7ad347b9f9fb00022a04ee0a39621a95bb51b76a4820d2efc7",
+  "measuredPythonScriptSha256": "d3bd68cf9c8ceb22b82e9062ba781639ea51f1b83ae9c2dcf2e4bddfd1ee72fd",
+  "excludedPressureAttempt": {
+    "run": "final-12m-pressure-default",
+    "excluded": true,
+    "completedJvmSamples": 0,
+    "ballastMiB": 8192,
+    "driverExitCode": -9,
+    "systemOomKillBefore": 0,
+    "systemOomKillAfter": 1,
+    "observedFailure": "Driver killed during anonymous ballast allocation before first JVM sample. Visible MemAvailable passed upfront check, but the unexposed limit was not observable; no usable pressure comparison.",
+    "followup": "Stopped strong pressure attempts.4GiB run completed with zero timed file refaults or scan/steal pages and full-file reads; this is not evidence of out-of-core behavior.",
+    "guardHardening": "After measurements, Python allocation now checks before each64MiB touch chunk and closes on exceptions. MemAvailable still cannot protect against a hidden limit."
+  },
+  "validFinalSamples": 36,
+  "testGate": {
+    "classes": 90,
+    "tests": 914,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0
+  },
+  "publishedImplementationCommit": "fe22947c29bffc091e9d90a4968523ddc213d904",
+  "publishedImplementationTree": "b288bbef648f2124a118859e5ae535f919c78aec"
+}
