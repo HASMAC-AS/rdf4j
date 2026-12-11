@@ -282,6 +282,46 @@ class LmdbDirectAdjacencyOptionsTest {
 	}
 
 	@Test
+	void rejectsInvalidReadPipelineProperties() {
+		LmdbStoreConfig config = new LmdbStoreConfig()
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER);
+		for (String property : new String[] { "rdf4j.lmdb.directAdjacency.buildReadThreads",
+				"rdf4j.lmdb.directAdjacency.buildBufferBytes" }) {
+			for (String invalid : new String[] { "0", "-1", "invalid" }) {
+				Map<String, String> properties = Map.of(property, invalid);
+				assertThatIllegalArgumentException()
+						.as("invalid pipeline option %s=%s", property, invalid)
+						.isThrownBy(() -> LmdbDirectAdjacencyOptions.resolve(config, 8 * GIB, properties::get, 8));
+			}
+		}
+	}
+
+	@Test
+	void readPipelineOptionsResolveIndependentlyOfEncodingWorkers() {
+		LmdbStoreConfig config = new LmdbStoreConfig().setDirectAdjacencyEnabled(true);
+		LmdbDirectAdjacencyOptions defaults = LmdbDirectAdjacencyOptions.resolve(config, 8 * GIB,
+				NO_PROPERTIES, 16);
+		assertThat(defaults.buildThreads()).isEqualTo(15);
+		assertThat(defaults.buildReadThreads()).isEqualTo(15);
+		assertThat(defaults.buildBufferBytes()).isEqualTo(8L << 20);
+
+		Map<String, String> properties = Map.of(LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, "4",
+				LmdbDirectAdjacencyOptions.BUILD_READ_THREADS_PROPERTY, "2",
+				LmdbDirectAdjacencyOptions.BUILD_BUFFER_BYTES_PROPERTY, "1048576");
+		LmdbDirectAdjacencyOptions selected = LmdbDirectAdjacencyOptions.resolve(config, 8 * GIB,
+				properties::get, 16);
+		assertThat(selected.buildThreads()).isEqualTo(4);
+		assertThat(selected.buildReadThreads()).isEqualTo(2);
+		assertThat(selected.buildBufferBytes()).isEqualTo(1L << 20);
+
+		Map<String, String> excessReaders = Map.of(LmdbDirectAdjacencyOptions.BUILD_THREADS_PROPERTY, "2",
+				LmdbDirectAdjacencyOptions.BUILD_READ_THREADS_PROPERTY, "8");
+		assertThat(LmdbDirectAdjacencyOptions.resolve(config, 8 * GIB, excessReaders::get, 16).buildReadThreads())
+				.isEqualTo(2);
+	}
+
+	@Test
 	void buildThreadsAlwaysLeaveOneForegroundProcessor() {
 		LmdbStoreConfig config = new LmdbStoreConfig()
 				.setDirectAdjacencyEnabled(true)

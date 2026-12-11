@@ -147,19 +147,52 @@ final class CsfPageData {
 		}
 	}
 
-	long[] rows = new long[16];
-	int[] rowFiberStarts = new int[17];
-	int[] rowFiberCounts = new int[16];
-	int[] rowQuadCounts = new int[16];
-	long[] neighbors = new long[32];
-	int[] fiberContextStarts = new int[33];
-	int[] fiberContextCounts = new int[32];
-	long[] contexts = new long[64];
+	long[] rows;
+	int[] rowFiberStarts;
+	int[] rowFiberCounts;
+	int[] rowQuadCounts;
+	long[] neighbors;
+	int[] fiberContextStarts;
+	int[] fiberContextCounts;
+	long[] contexts;
 
 	int rowCount;
 	int fiberCount;
 	int quadCount;
 	private boolean rowOpen;
+
+	CsfPageData() {
+		this(16, 32, 64);
+	}
+
+	private CsfPageData(int rowCapacity, int fiberCapacity, int quadCapacity) {
+		rows = new long[rowCapacity];
+		rowFiberStarts = new int[rowCapacity + 1];
+		rowFiberCounts = new int[rowCapacity];
+		rowQuadCounts = new int[rowCapacity];
+		neighbors = new long[fiberCapacity];
+		fiberContextStarts = new int[fiberCapacity + 1];
+		fiberContextCounts = new int[fiberCapacity];
+		contexts = new long[quadCapacity];
+	}
+
+	/** Owns only the requested primitive coordinates; no source view or mapped-memory reference escapes. */
+	static CsfPageData copyRows(CsfPageData source, int from, int to) {
+		int fibers = source.rowFiberStarts[to] - source.rowFiberStarts[from];
+		int quads = source.fiberContextStarts[source.rowFiberStarts[to]]
+				- source.fiberContextStarts[source.rowFiberStarts[from]];
+		CsfPageData copy = new CsfPageData(to - from, fibers, quads);
+		copy.appendRowsFrom(source, from, to);
+		return copy;
+	}
+
+	static long modeledCopyBytes(CsfPageData source, int from, int to) {
+		int fibers = source.rowFiberStarts[to] - source.rowFiberStarts[from];
+		int quads = source.fiberContextStarts[source.rowFiberStarts[to]]
+				- source.fiberContextStarts[source.rowFiberStarts[from]];
+		// Object, eight array headers and conservative alignment, followed by exact primitive capacities.
+		return 256L + (to - from) * 20L + fibers * 16L + quads * Long.BYTES;
+	}
 
 	boolean isEmpty() {
 		return rowCount == 0;

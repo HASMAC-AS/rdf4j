@@ -1345,9 +1345,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			metrics.recordBuildStarted();
 			LmdbInMemoryAdjacencyIndex index;
 			long baseRevision;
-			try {
+			try (LmdbAdjacencyBuildCoordinator.Lease ignored = LmdbAdjacencyBuildCoordinator.GLOBAL.acquire()) {
 				try (LmdbAdjacencyBuildTxnFamily sourceFamily = new LmdbAdjacencyBuildTxnFamily(tripleStore,
-						options.buildThreads())) {
+						options.buildReadThreads())) {
 					baseRevision = sourceFamily.snapshotRevision();
 					hold.narrowTo(baseRevision);
 					// Resolve selected predicates only after pinning: a dictionary ID always commits before the
@@ -1355,14 +1355,20 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 					LmdbAdjacencyCoverage coverage = resolveCoverage();
 					account.beginProgressLogging();
 					logger.info("Creating in-memory adjacency structures: repository={}, format=paged-csf, "
-							+ "snapshotRevision={}, {}", account.repositoryId(), baseRevision,
+							+ "snapshotRevision={}, readThreads={}, workerLimit={}, buildBufferBytes={}, {}",
+							account.repositoryId(), baseRevision, options.buildReadThreads(), options.buildThreads(),
+							options.buildBufferBytes(),
 							account.memoryUsageSummary());
 					index = LmdbPagedCsfBaseBuilder.build(sourceFamily, coverage, account, baseArenaRegionBytes,
-							workspaceRegionBytes, options.buildThreads(), metrics, nodePredicateOptions(),
+							workspaceRegionBytes, options.buildThreads(), options.buildReadThreads(),
+							options.buildBufferBytes(), metrics, nodePredicateOptions(),
 							valueStore == null ? ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE
 									: valueStore::literalDatatypeIds);
 				}
 			} catch (Exception | Error failure) {
+				if (failure instanceof InterruptedException) {
+					Thread.currentThread().interrupt();
+				}
 				awaitStartupBuild = false;
 				metrics.recordBuildAborted();
 				rememberUnexpectedMaintenanceFailure(failure);
@@ -1412,10 +1418,14 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				throw failure;
 			}
 			metrics.recordBuildCompleted();
+			LmdbAdjacencyMetrics.BuildPipeline pipeline = metrics.buildPipeline();
 			logger.info(
 					"Built in-memory adjacency structures: repository={}, format=paged-csf, snapshotRevision={}, "
-							+ "replayedThrough={}, {}",
-					account.repositoryId(), baseRevision, applied, account.memoryUsageSummary());
+							+ "replayedThrough={}, readThreads={}, encodeThreads={}, bufferBytes={}, "
+							+ "bufferHighWaterBytes={}, maximumQueuedJobs={}, maximumEncodeConcurrency={}, {}",
+					account.repositoryId(), baseRevision, applied, pipeline.readThreads(), pipeline.encodeThreads(),
+					pipeline.bufferBytes(), pipeline.highWaterBytes(), pipeline.maximumQueuedJobs(),
+					pipeline.maximumEncodeConcurrency(), account.memoryUsageSummary());
 			return new Candidate<>(index, overlays, baseRevision, applied);
 		}
 

@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup;
 import org.junit.jupiter.api.Test;
 
 class LmdbPagedCsfParallelBaseBuilderTest {
@@ -176,14 +177,14 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 	}
 
 	@Test
-	void requestedWorkersActuallyOverlap() throws IOException {
+	void logicalSourcePlanesDoNotOverlapEvenWithSeveralWorkers() throws IOException {
 		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1L << 30);
 		try (OverlapFamily family = new OverlapFamily();
 				LmdbInMemoryAdjacencyIndex index = LmdbPagedCsfBaseBuilder.build(family,
 						LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 16, 4, null)) {
 			assertThat(index.statementCount()).isEqualTo(2);
 			assertThat(index.incidenceCount()).isEqualTo(4);
-			assertThat(family.streaming.maximumConcurrent()).isEqualTo(4);
+			assertThat(family.streaming.maximumConcurrent()).isEqualTo(1);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}
@@ -193,7 +194,8 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1L << 30);
 		try (ManyRangeFamily family = new ManyRangeFamily(8);
 				LmdbInMemoryAdjacencyIndex index = LmdbPagedCsfBaseBuilder.build(family,
-						LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 16, 8, null)) {
+						LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 16, 8, 8, 8L << 20, null,
+						LmdbNodePredicateOptions.OUTGOING, LiteralDatatypeLookup.NONE)) {
 			assertThat(index.statementCount()).isEqualTo(16);
 			assertThat(index.incidenceCount()).isEqualTo(32);
 			assertThat(family.maximumConcurrent()).isGreaterThan(4);
@@ -228,7 +230,8 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		FailingRangeFamily family = new FailingRangeFamily();
 
 		assertThatThrownBy(() -> LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), account,
-				1L << 20, 1L << 16, 4, null))
+				1L << 20, 1L << 16, 4, 4, 8L << 20, null,
+				LmdbNodePredicateOptions.OUTGOING, LiteralDatatypeLookup.NONE))
 						.isInstanceOf(IllegalStateException.class)
 						.hasMessageContaining("injected paged range failure");
 		assertThat(family.cancelled).isTrue();
@@ -244,7 +247,8 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		Thread coordinator = Thread.ofPlatform().start(() -> {
 			try {
 				LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), account, 1L << 20,
-						1L << 16, 4, null);
+						1L << 16, 4, 4, 8L << 20, null,
+						LmdbNodePredicateOptions.OUTGOING, LiteralDatatypeLookup.NONE);
 			} catch (Throwable t) {
 				failure.set(t);
 			}
@@ -290,7 +294,8 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1L << 30);
 		try (ManyRangeFamily family = new ManyRangeFamily(8, order);
 				LmdbInMemoryAdjacencyIndex index = LmdbPagedCsfBaseBuilder.build(family,
-						LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 16, threads, null)) {
+						LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 16, threads, threads, 8L << 20, null,
+						LmdbNodePredicateOptions.OUTGOING, LiteralDatatypeLookup.NONE)) {
 			StringBuilder values = new StringBuilder();
 			StringBuilder handles = new StringBuilder();
 			for (int predicateOrdinal = 0; predicateOrdinal < ManyRangeScanner.PREDICATE_COUNT; predicateOrdinal++) {
@@ -338,7 +343,8 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 		LmdbAdjacencyMetrics metrics = new LmdbAdjacencyMetrics();
 		try (ManyRangeFamily family = new ManyRangeFamily(8);
 				LmdbInMemoryAdjacencyIndex ignored = LmdbPagedCsfBaseBuilder.build(family,
-						LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 16, 8, metrics)) {
+						LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 16, 8, 8, 8L << 20, metrics,
+						LmdbNodePredicateOptions.OUTGOING, LiteralDatatypeLookup.NONE)) {
 			LmdbAdjacencyMetrics.Snapshot snapshot = metrics.snapshot("test", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 					0, 0, 0, 0, 0, 0, 0);
 			assertThat(longField(snapshot, "desiredBuildThreads")).isEqualTo(8);
@@ -1051,21 +1057,17 @@ class LmdbPagedCsfParallelBaseBuilderTest {
 
 	private static final class ConcurrentScanGate {
 
-		private final CountDownLatch entered = new CountDownLatch(4);
 		private final AtomicInteger concurrent = new AtomicInteger();
 		private final AtomicInteger maximumConcurrent = new AtomicInteger();
 
 		private void enter() {
 			int active = concurrent.incrementAndGet();
 			maximumConcurrent.accumulateAndGet(active, Math::max);
-			entered.countDown();
 			try {
-				if (!entered.await(10, TimeUnit.SECONDS)) {
-					throw new AssertionError("four paged CSF plane scans did not overlap");
-				}
+				Thread.sleep(25);
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
-				throw new AssertionError("interrupted while waiting for paged CSF plane peers", e);
+				throw new AssertionError("interrupted while observing paged CSF source concurrency", e);
 			} finally {
 				concurrent.decrementAndGet();
 			}

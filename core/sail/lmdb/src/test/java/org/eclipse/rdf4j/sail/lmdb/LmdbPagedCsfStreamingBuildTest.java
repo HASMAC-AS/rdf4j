@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntConsumer;
 
+import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup;
 import org.junit.jupiter.api.Test;
 
 class LmdbPagedCsfStreamingBuildTest {
@@ -42,8 +43,8 @@ class LmdbPagedCsfStreamingBuildTest {
 			LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1L << 30);
 			try (CountingFamily family = new CountingFamily();
 					LmdbInMemoryAdjacencyIndex index = LmdbPagedCsfBaseBuilder.build(family,
-							LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 16, workers, null,
-							LmdbNodePredicateOptions.DISABLED)) {
+							LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 16, workers, workers, 8L << 20,
+							null, LmdbNodePredicateOptions.DISABLED, LiteralDatatypeLookup.NONE)) {
 				assertThat(index.statementCount()).isEqualTo(6);
 				assertThat(index.incidenceCount()).isEqualTo(12);
 				assertRun(index, 0, S0, P0, new long[] { O0, O0 }, new long[] { 0, CONTEXT });
@@ -128,8 +129,10 @@ class LmdbPagedCsfStreamingBuildTest {
 				afterFirstPages.set(account.chargedBytes(LmdbAdjacencyMemoryAccount.MemoryKind.BUILD_COUNTERS));
 			}
 		});
-		try (LmdbInMemoryAdjacencyIndex index = LmdbPagedCsfBaseBuilder.build(scanner,
-				LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 16)) {
+		try (CountingFamily family = new CountingFamily(new CountingScanner[] { scanner, scanner, scanner, scanner });
+				LmdbInMemoryAdjacencyIndex index = LmdbPagedCsfBaseBuilder.build(family,
+						LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 16, 1, 1, 0, null,
+						LmdbNodePredicateOptions.OUTGOING, LiteralDatatypeLookup.NONE)) {
 			assertThat(index.statementCount()).isEqualTo(32_768);
 			long stagedGrowth = afterFirstPages.get() - beforeEncoding.get();
 			assertThat(stagedGrowth).as("8 MiB of initial staging plus modeled heap descriptors")
@@ -153,6 +156,36 @@ class LmdbPagedCsfStreamingBuildTest {
 				assertRun(index, 0, subject, P0, new long[] { object }, new long[] { 0 });
 				assertRun(index, 1, object, P0, new long[] { subject }, new long[] { 0 });
 			}
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void queuedInputPreservesTheHeadroomNeededToSealWideFinalOutput() throws IOException {
+		int rows = 4_000_000;
+		long maxBytes = 92L << 20;
+		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(maxBytes);
+		LmdbAdjacencyMetrics metrics = new LmdbAdjacencyMetrics();
+		CountingScanner[] scanners = new CountingScanner[4];
+		for (int i = 0; i < scanners.length; i++) {
+			scanners[i] = new SparseIdScanner(rows);
+		}
+		try (CountingFamily family = new CountingFamily(scanners);
+				var index = LmdbPagedCsfBaseBuilder.build(family, LmdbAdjacencyCoverage.full(), account,
+						1L << 20, 1L << 16, 4, 1, 8L << 20, metrics,
+						LmdbNodePredicateOptions.DISABLED, LiteralDatatypeLookup.NONE)) {
+			assertThat(index.statementCount()).isEqualTo(rows);
+			assertThat(index.incidenceCount()).isEqualTo(2L * rows);
+			for (int row : new int[] { 0, rows / 2, rows - 1 }) {
+				long subject = SparseIdScanner.subject(row);
+				long object = SparseIdScanner.object(row);
+				assertRun(index, 0, subject, P0, new long[] { object }, new long[] { 0 });
+				assertRun(index, 1, object, P0, new long[] { subject }, new long[] { 0 });
+			}
+			assertThat(metrics.buildPipeline().highWaterBytes()).isPositive()
+					.isLessThanOrEqualTo(metrics.buildPipeline().bufferBytes());
+			assertThat(index.arenaCatalog().csfBase().nativeBytes()).isGreaterThan(maxBytes * 4 / 5);
+			assertThat(account.highWaterBytes()).isLessThanOrEqualTo(maxBytes);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}
@@ -244,12 +277,12 @@ class LmdbPagedCsfStreamingBuildTest {
 		CountingScanner[] scanners = new CountingScanner[4];
 		for (int i = 0; i < scanners.length; i++) {
 			scanners[i] = new WideMixedPredicateScanner(rows, row -> {
-			}, synchronizeScanners);
+			}, synchronizeScanners, true);
 		}
 		try (CountingFamily family = new CountingFamily(scanners);
 				LmdbInMemoryAdjacencyIndex index = LmdbPagedCsfBaseBuilder.build(family,
-						LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 16, 2, metrics,
-						LmdbNodePredicateOptions.DISABLED)) {
+						LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 16, 2, 2, 8L << 20, metrics,
+						LmdbNodePredicateOptions.DISABLED, LiteralDatatypeLookup.NONE)) {
 			assertThat(index.statementCount()).isEqualTo(4L * rows);
 			LmdbAdjacencyMetrics.Snapshot snapshot = metrics.snapshot("test", 0, 0, 0, 0, 0, 0, 0, 0, 0,
 					0, 0, 0, 0, 0, 0, 0, 0);
@@ -265,19 +298,55 @@ class LmdbPagedCsfStreamingBuildTest {
 		assertWorkerCount(4L << 20, 1);
 	}
 
+	@Test
+	void oneReaderPipelineSharesTheTemporaryAllowanceWithFinalOutput() throws IOException {
+		int rows = 256_000;
+		long maxBytes = 40L << 20;
+		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(maxBytes);
+		LmdbAdjacencyMetrics metrics = new LmdbAdjacencyMetrics();
+		CountingScanner[] scanners = new CountingScanner[4];
+		for (int i = 0; i < scanners.length; i++) {
+			scanners[i] = new WideMixedPredicateScanner(rows);
+		}
+		try (CountingFamily family = new CountingFamily(scanners);
+				LmdbInMemoryAdjacencyIndex index = LmdbPagedCsfBaseBuilder.build(family,
+						LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 16, 4, 1, 8L << 20, metrics,
+						LmdbNodePredicateOptions.DISABLED, LiteralDatatypeLookup.NONE)) {
+			assertThat(index.statementCount()).isEqualTo(4L * rows);
+			for (int row : new int[] { 0, rows / 2, rows - 1 }) {
+				assertRun(index, 0, WideMixedPredicateScanner.subject(row), P0,
+						new long[] { WideMixedPredicateScanner.object(row), WideMixedPredicateScanner.object(row) },
+						new long[] { 0, CONTEXT });
+			}
+			LmdbAdjacencyMetrics.Snapshot snapshot = metrics.snapshot("test", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+					0, 0, 0, 0, 0, 0, 0);
+			assertThat(snapshot.buildPipeline.readThreads()).isEqualTo(1);
+			assertThat(snapshot.buildPipeline.encodeThreads()).isEqualTo(3);
+			assertThat(snapshot.buildPipeline.highWaterBytes()).isPositive()
+					.isLessThanOrEqualTo(snapshot.buildPipeline.bufferBytes());
+			assertThat(snapshot.buildPipeline.maximumEncodeConcurrency()).isBetween(1L, 3L);
+			assertThat(snapshot.maximumBuildConcurrency).isEqualTo(1);
+			assertThat(snapshot.buildScratchHighWaterBytes).isLessThanOrEqualTo(maxBytes / 10);
+			assertThat(account.highWaterBytes()).isLessThanOrEqualTo(maxBytes);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
 	private static void assertWorkerCount(long maxBytes, int expectedWorkers) throws IOException {
 		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(maxBytes);
 		LmdbAdjacencyMetrics metrics = new LmdbAdjacencyMetrics();
 		try (CountingFamily family = new CountingFamily();
 				LmdbInMemoryAdjacencyIndex index = LmdbPagedCsfBaseBuilder.build(family,
-						LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 16, 4, metrics,
-						LmdbNodePredicateOptions.DISABLED)) {
+						LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 16, 4, 4, 8L << 20, metrics,
+						LmdbNodePredicateOptions.DISABLED, LiteralDatatypeLookup.NONE)) {
 			assertThat(index.statementCount()).isEqualTo(6);
 			assertThat(index.incidenceCount()).isEqualTo(12);
 			LmdbAdjacencyMetrics.Snapshot snapshot = metrics.snapshot("test", 0, 0, 0, 0, 0, 0, 0, 0, 0,
 					0, 0, 0, 0, 0, 0, 0, 0);
 			assertThat(snapshot.desiredBuildThreads).isEqualTo(4);
-			assertThat(snapshot.lastBuildThreads).isEqualTo(expectedWorkers);
+			assertThat(snapshot.buildPipeline.readThreads()).isEqualTo(expectedWorkers);
+			assertThat(snapshot.buildPipeline.readThreads() + snapshot.buildPipeline.encodeThreads())
+					.isLessThanOrEqualTo(4);
 			assertThat(account.highWaterBytes()).isLessThanOrEqualTo(maxBytes);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
@@ -571,6 +640,7 @@ class LmdbPagedCsfStreamingBuildTest {
 	private static final class WideMixedPredicateScanner extends CountingScanner {
 		private final int rows;
 		private final IntConsumer observeOutgoingRow;
+		private final boolean partitioned;
 
 		private WideMixedPredicateScanner(int rows) {
 			this(rows, row -> {
@@ -583,21 +653,35 @@ class LmdbPagedCsfStreamingBuildTest {
 		}
 
 		private WideMixedPredicateScanner(int rows, IntConsumer observeOutgoingRow, Runnable beforeScan) {
+			this(rows, observeOutgoingRow, beforeScan, false);
+		}
+
+		private WideMixedPredicateScanner(int rows, IntConsumer observeOutgoingRow, Runnable beforeScan,
+				boolean partitioned) {
 			super(new AtomicIntegerArray(8), beforeScan);
 			this.rows = rows;
 			this.observeOutgoingRow = observeOutgoingRow;
+			this.partitioned = partitioned;
 		}
 
 		@Override
 		public ScanRange[] planRanges(int plane, LmdbAdjacencyCoverage coverage, long[] sortedPredicates,
 				int targetRanges) {
-			return NO_SCAN_RANGES;
+			return partitioned ? super.planRanges(plane, coverage, sortedPredicates, targetRanges) : NO_SCAN_RANGES;
 		}
 
 		@Override
 		public void scanRange(int plane, LmdbAdjacencyCoverage coverage, ScanRange range, GroupConsumer consumer) {
 			if (plane < 2) {
 				super.beforeScan.run();
+			}
+			if (partitioned && plane < 2) {
+				for (int row = 0; row < rows; row++) {
+					long key = plane == 0 ? subject(row) : object(row);
+					long neighbor = plane == 0 ? object(row) : subject(row);
+					emitRow(consumer, plane, range.constrainedPredicate(), key, neighbor);
+				}
+				return;
 			}
 			if (plane == 0) {
 				for (int row = 0; row < rows; row++) {

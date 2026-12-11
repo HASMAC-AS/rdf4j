@@ -95,6 +95,13 @@ final class LmdbAdjacencyMetrics {
 	private final LongAdder buildAdmissionFlushes = new LongAdder();
 	private final LongAdder buildRangeFlushes = new LongAdder();
 	private final LongAdder buildContinuationSplits = new LongAdder();
+	private volatile int buildReadThreads;
+	private volatile int buildEncodeThreads;
+	private volatile long buildBufferBytes;
+	private final AtomicLong buildPipelineHighWaterBytes = new AtomicLong();
+	private final AtomicLong buildMaximumQueuedJobs = new AtomicLong();
+	private final AtomicLong buildMaximumEncodeConcurrency = new AtomicLong();
+	private volatile BuildDatatypeLookups buildDatatypeLookups = BuildDatatypeLookups.EMPTY;
 	private final AtomicLong cursorRowsScanned = new AtomicLong();
 	private final AtomicLong cursorRowsMatched = new AtomicLong();
 	private final AtomicLong cursorRowsSkipped = new AtomicLong();
@@ -175,6 +182,13 @@ final class LmdbAdjacencyMetrics {
 		buildAdmissionFlushes.reset();
 		buildRangeFlushes.reset();
 		buildContinuationSplits.reset();
+		buildReadThreads = 0;
+		buildEncodeThreads = 0;
+		buildBufferBytes = 0;
+		buildPipelineHighWaterBytes.set(0);
+		buildMaximumQueuedJobs.set(0);
+		buildMaximumEncodeConcurrency.set(0);
+		buildDatatypeLookups = BuildDatatypeLookups.EMPTY;
 		cursorRowsScanned.set(0);
 		cursorRowsMatched.set(0);
 		cursorRowsSkipped.set(0);
@@ -197,6 +211,49 @@ final class LmdbAdjacencyMetrics {
 	}
 
 	record BuildPacking(long capacityFlushes, long admissionFlushes, long rangeFlushes, long continuationSplits) {
+	}
+
+	void recordBuildPipeline(int readers, int encoders, long admittedBufferBytes) {
+		if (readers < 1) {
+			throw new IllegalArgumentException("build read thread count must be positive: " + readers);
+		}
+		requireNonNegative("build encoding thread count", encoders);
+		requireNonNegative("build pipeline buffer bytes", admittedBufferBytes);
+		buildReadThreads = readers;
+		buildEncodeThreads = encoders;
+		buildBufferBytes = admittedBufferBytes;
+	}
+
+	void recordBuildPipelineHighWater(long bytes, int queuedJobs, int activeEncoders) {
+		requireNonNegative("build pipeline high-water bytes", bytes);
+		requireNonNegative("queued encoding jobs", queuedJobs);
+		requireNonNegative("active encoding workers", activeEncoders);
+		buildPipelineHighWaterBytes.accumulateAndGet(bytes, Math::max);
+		buildMaximumQueuedJobs.accumulateAndGet(queuedJobs, Math::max);
+		buildMaximumEncodeConcurrency.accumulateAndGet(activeEncoders, Math::max);
+	}
+
+	BuildPipeline buildPipeline() {
+		return new BuildPipeline(buildReadThreads, buildEncodeThreads, buildBufferBytes,
+				buildPipelineHighWaterBytes.get(), buildMaximumQueuedJobs.get(),
+				buildMaximumEncodeConcurrency.get());
+	}
+
+	/** Effective source/encoding limits and admitted transient pipeline workspace, excluding the final index. */
+	record BuildPipeline(int readThreads, int encodeThreads, long bufferBytes, long highWaterBytes,
+			long maximumQueuedJobs, long maximumEncodeConcurrency) {
+	}
+
+	void recordBuildDatatypeLookups(long requestedIds, long cacheHits, long sourceIds, long sourceCalls,
+			long sourceNanos, long waitNanos, long modeledBytes) {
+		buildDatatypeLookups = new BuildDatatypeLookups(requestedIds, cacheHits, sourceIds, sourceCalls,
+				sourceNanos, waitNanos, modeledBytes);
+	}
+
+	/** Counts delegated datatype IDs, which may be served by a ValueStore overlay or LMDB's file cache. */
+	record BuildDatatypeLookups(long requestedIds, long cacheHits, long sourceIds, long sourceCalls,
+			long sourceNanos, long waitNanos, long modeledBytes) {
+		private static final BuildDatatypeLookups EMPTY = new BuildDatatypeLookups(0, 0, 0, 0, 0, 0, 0);
 	}
 
 	void recordBuildScratchHighWater(long bytes) {
@@ -369,6 +426,7 @@ final class LmdbAdjacencyMetrics {
 				completedBuildRanges.get(), buildScratchHighWaterBytes.get(),
 				new BuildPacking(buildCapacityFlushes.sum(), buildAdmissionFlushes.sum(), buildRangeFlushes.sum(),
 						buildContinuationSplits.sum()),
+				buildPipeline(), buildDatatypeLookups,
 				cursorRowsScanned.get(),
 				cursorRowsMatched.get(), cursorRowsSkipped.get(), cursorSeeks.get(),
 				pass1SourceVisits.get(), pass1Nanos.get(), pass3SourceVisits.get(), pass3Nanos.get(),
@@ -458,6 +516,8 @@ final class LmdbAdjacencyMetrics {
 		final long completedBuildRanges;
 		final long buildScratchHighWaterBytes;
 		final BuildPacking buildPacking;
+		final BuildPipeline buildPipeline;
+		final BuildDatatypeLookups buildDatatypeLookups;
 		final long cursorRowsScanned;
 		final long cursorRowsMatched;
 		final long cursorRowsSkipped;
@@ -502,7 +562,8 @@ final class LmdbAdjacencyMetrics {
 				long buildsCompleted, long buildsAborted, long shadowComparisons, long shadowMismatches,
 				long activeBuildThreads, long desiredBuildThreads, long lastBuildThreads,
 				long maximumBuildConcurrency, long plannedBuildRanges, long completedBuildRanges,
-				long buildScratchHighWaterBytes, BuildPacking buildPacking, long cursorRowsScanned,
+				long buildScratchHighWaterBytes, BuildPacking buildPacking, BuildPipeline buildPipeline,
+				BuildDatatypeLookups buildDatatypeLookups, long cursorRowsScanned,
 				long cursorRowsMatched,
 				long cursorRowsSkipped, long cursorSeeks, long pass1SourceVisits, long pass1Nanos,
 				long pass3SourceVisits, long pass3Nanos, long buildElapsedNanos, long projectedBuildNanos,
@@ -545,6 +606,8 @@ final class LmdbAdjacencyMetrics {
 			this.completedBuildRanges = completedBuildRanges;
 			this.buildScratchHighWaterBytes = buildScratchHighWaterBytes;
 			this.buildPacking = buildPacking;
+			this.buildPipeline = buildPipeline;
+			this.buildDatatypeLookups = buildDatatypeLookups;
 			this.cursorRowsScanned = cursorRowsScanned;
 			this.cursorRowsMatched = cursorRowsMatched;
 			this.cursorRowsSkipped = cursorRowsSkipped;

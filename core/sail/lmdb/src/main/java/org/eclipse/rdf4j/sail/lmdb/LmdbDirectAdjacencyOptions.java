@@ -48,6 +48,9 @@ final class LmdbDirectAdjacencyOptions {
 	static final String SUPERNODE_CHUNK_EDGES_PROPERTY = "rdf4j.lmdb.directAdjacency.supernodeChunkEdges";
 	static final String SUPERNODE_TARGET_BYTES_PROPERTY = "rdf4j.lmdb.directAdjacency.supernodeTargetBytes";
 	static final String BUILD_THREADS_PROPERTY = "rdf4j.lmdb.directAdjacency.buildThreads";
+	static final String BUILD_READ_THREADS_PROPERTY = "rdf4j.lmdb.directAdjacency.buildReadThreads";
+	static final String BUILD_BUFFER_BYTES_PROPERTY = "rdf4j.lmdb.directAdjacency.buildBufferBytes";
+	static final long DEFAULT_BUILD_BUFFER_BYTES = 8L << 20;
 	static final String BUILD_TARGET_MILLIS_PROPERTY = "rdf4j.lmdb.directAdjacency.buildTargetMillis";
 	static final String BUILD_RETRY_MILLIS_PROPERTY = "rdf4j.lmdb.directAdjacency.buildRetryMillis";
 	static final String SHADOW_SAMPLE_EVERY_PROPERTY = "rdf4j.lmdb.directAdjacency.shadowSampleEvery";
@@ -73,6 +76,8 @@ final class LmdbDirectAdjacencyOptions {
 	private final long supernodeChunkEdges;
 	private final long supernodeTargetBytes;
 	private final int buildThreads;
+	private final int buildReadThreads;
+	private final long buildBufferBytes;
 	private final long buildTargetMillis;
 	private final long buildRetryMillis;
 	private final long shadowSampleEvery;
@@ -86,6 +91,7 @@ final class LmdbDirectAdjacencyOptions {
 			long effectiveMaxBytes, long commitMaxBytes, long backlogMaxBytes, long sealWarnMillis,
 			int maxDeltaGenerations,
 			long supernodeEdges, long supernodeChunkEdges, long supernodeTargetBytes, int buildThreads,
+			int buildReadThreads, long buildBufferBytes,
 			long buildTargetMillis, long buildRetryMillis, long shadowSampleEvery,
 			boolean nodePredicateProjectionEnabled, boolean nodePredicateProjectionIncomingEnabled,
 			boolean synchronousMaintenance, boolean failOnMaintenanceError) {
@@ -106,6 +112,8 @@ final class LmdbDirectAdjacencyOptions {
 		this.supernodeChunkEdges = supernodeChunkEdges;
 		this.supernodeTargetBytes = supernodeTargetBytes;
 		this.buildThreads = buildThreads;
+		this.buildReadThreads = buildReadThreads;
+		this.buildBufferBytes = buildBufferBytes;
 		this.buildTargetMillis = buildTargetMillis;
 		this.buildRetryMillis = buildRetryMillis;
 		this.shadowSampleEvery = shadowSampleEvery;
@@ -158,6 +166,10 @@ final class LmdbDirectAdjacencyOptions {
 		int workerLimit = Math.max(1, visibleProcessors - 1);
 		int buildThreads = Math.min(workerLimit,
 				boundedIntProperty(properties, BUILD_THREADS_PROPERTY, workerLimit, 1, visibleProcessors));
+		int buildReadThreads = Math.min(buildThreads,
+				boundedIntProperty(properties, BUILD_READ_THREADS_PROPERTY, buildThreads, 1, visibleProcessors));
+		long buildBufferBytes = positiveLongProperty(properties, BUILD_BUFFER_BYTES_PROPERTY,
+				DEFAULT_BUILD_BUFFER_BYTES);
 		long buildTargetMillis = positiveLongProperty(properties, BUILD_TARGET_MILLIS_PROPERTY, 43_200_000L);
 		long buildRetryMillis = positiveLongProperty(properties, BUILD_RETRY_MILLIS_PROPERTY, 60_000L);
 		long shadowSampleEvery = positiveLongProperty(properties, SHADOW_SAMPLE_EVERY_PROPERTY, 10_000L);
@@ -172,7 +184,8 @@ final class LmdbDirectAdjacencyOptions {
 				memoryLimitBytes, effectiveMaxBytes, commitMaxBytes, backlogMaxBytes, sealWarnMillis,
 				maxDeltaGenerations,
 				supernodeEdges,
-				supernodeChunkEdges, supernodeTargetBytes, buildThreads, buildTargetMillis, buildRetryMillis,
+				supernodeChunkEdges, supernodeTargetBytes, buildThreads, buildReadThreads, buildBufferBytes,
+				buildTargetMillis, buildRetryMillis,
 				shadowSampleEvery, nodePredicateProjection, nodePredicateProjectionIncoming, synchronousMaintenance,
 				failOnMaintenanceError);
 	}
@@ -180,7 +193,8 @@ final class LmdbDirectAdjacencyOptions {
 	private static LmdbDirectAdjacencyOptions disabled(LmdbStoreConfig config, long memoryLimitBytes) {
 		return new LmdbDirectAdjacencyOptions(DirectAdjacencyMode.DISABLED, config.getDirectAdjacencyCoverage(),
 				config.getDirectAdjacencyPredicates(), false, config.getDirectAdjacencyMaxBytes(), memoryLimitBytes,
-				0L, 0L, 0L, 1_000L, 8, 4_096L, 4_096L, 65_536L, 1, 43_200_000L, 60_000L, 10_000L,
+				0L, 0L, 0L, 1_000L, 8, 4_096L, 4_096L, 65_536L, 1, 1, DEFAULT_BUILD_BUFFER_BYTES,
+				43_200_000L, 60_000L, 10_000L,
 				true, false, true, false);
 	}
 
@@ -397,6 +411,16 @@ final class LmdbDirectAdjacencyOptions {
 
 	int buildThreads() {
 		return buildThreads;
+	}
+
+	/** Maximum simultaneous statement scans; page encoding has its own worker allowance. */
+	int buildReadThreads() {
+		return buildReadThreads;
+	}
+
+	/** Upper bound on the admitted page-encoding pipeline workspace, including queued output. */
+	long buildBufferBytes() {
+		return buildBufferBytes;
 	}
 
 	long buildTargetMillis() {

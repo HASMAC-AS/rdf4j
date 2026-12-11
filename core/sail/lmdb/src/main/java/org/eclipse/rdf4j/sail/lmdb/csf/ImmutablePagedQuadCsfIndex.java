@@ -13,14 +13,21 @@
 package org.eclipse.rdf4j.sail.lmdb.csf;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -244,6 +251,15 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	public static Builder streamingBuilder(int predicateCount, MemoryBudget outputBudget, MemoryBudget minimumBudget,
 			int minimumStageBytes, LiteralDatatypeLookup literalDatatypeLookup, StreamingStagePolicy stagePolicy,
 			StreamingRange range) {
+		return streamingBuilder(predicateCount, outputBudget, minimumBudget, minimumStageBytes, literalDatatypeLookup,
+				stagePolicy, range, null);
+	}
+
+	/** The pool outlives every builder using it; each builder retains one source reader's ordered output queue. */
+	@InternalUseOnly
+	public static Builder streamingBuilder(int predicateCount, MemoryBudget outputBudget, MemoryBudget minimumBudget,
+			int minimumStageBytes, LiteralDatatypeLookup literalDatatypeLookup, StreamingStagePolicy stagePolicy,
+			StreamingRange range, PageEncodingPool encodingPool) {
 		if (predicateCount < 0 || predicateCount > Integer.MAX_VALUE / PLANE_COUNT) {
 			throw new IllegalArgumentException("predicate count out of range: " + predicateCount);
 		}
@@ -251,10 +267,393 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		StreamingSink sink = new StreamingSink(predicateCount, Objects.requireNonNull(outputBudget, "outputBudget"),
 				Objects.requireNonNull(minimumBudget, "minimumBudget"), minimumStageBytes, stagePolicy, range);
 		try {
-			return new Builder(predicateCount, sink, literalDatatypeLookup);
+			return new Builder(predicateCount, sink, literalDatatypeLookup, encodingPool);
 		} catch (RuntimeException | Error failure) {
 			sink.close();
 			throw failure;
+		}
+	}
+
+	/**
+	 * Build-scoped CPU workers over owned primitive page inputs. The byte limit includes copied inputs, conservative
+	 * encoder scratch, and two native output slots per admitted job. Separate output slots prevent later jobs from
+	 * exhausting the memory required by the oldest job. Allocation is charged before copying, and a declined admission
+	 * falls back to the existing synchronous encoder after draining earlier jobs.
+	 */
+	@InternalUseOnly
+	public static final class PageEncodingPool implements AutoCloseable {
+		private final ExecutorService executor;
+		private final MemoryBudget memoryBudget;
+		private final long bufferBytes;
+		private final long readerBytes;
+		private long liveBytes;
+		private long highWaterBytes;
+		private int liveJobs;
+		private int maximumJobs;
+		private int activeWorkers;
+		private int maximumWorkers;
+
+		public PageEncodingPool(int workers, int readers, long bufferBytes, MemoryBudget memoryBudget) {
+			if (workers <= 0 || readers <= 0 || bufferBytes < 0) {
+				throw new IllegalArgumentException("invalid CSF encoding pool limits");
+			}
+			this.bufferBytes = bufferBytes;
+			this.readerBytes = bufferBytes / readers;
+			this.memoryBudget = Objects.requireNonNull(memoryBudget, "memoryBudget");
+			AtomicInteger number = new AtomicInteger();
+			executor = Executors.newFixedThreadPool(workers, runnable -> {
+				Thread thread = new Thread(runnable, "lmdb-csf-encode-" + number.incrementAndGet());
+				thread.setDaemon(true);
+				return thread;
+			});
+		}
+
+		private synchronized MemoryReservation tryAdmit(long bytes) {
+			if (bytes > bufferBytes - liveBytes) {
+				return null;
+			}
+			MemoryReservation charge = memoryBudget.reserve(EncodingJob.NATIVE_BYTES,
+					bytes - EncodingJob.NATIVE_BYTES);
+			if (charge == null) {
+				return null;
+			}
+			liveBytes += bytes;
+			liveJobs++;
+			highWaterBytes = Math.max(highWaterBytes, liveBytes);
+			maximumJobs = Math.max(maximumJobs, liveJobs);
+			return () -> {
+				synchronized (PageEncodingPool.this) {
+					liveBytes -= bytes;
+					liveJobs--;
+				}
+				charge.close();
+			};
+		}
+
+		private synchronized void workerStarted() {
+			maximumWorkers = Math.max(maximumWorkers, ++activeWorkers);
+		}
+
+		private synchronized void workerFinished() {
+			activeWorkers--;
+		}
+
+		public synchronized long highWaterBytes() {
+			return highWaterBytes;
+		}
+
+		public synchronized int maximumQueuedJobs() {
+			return maximumJobs;
+		}
+
+		public synchronized int maximumConcurrency() {
+			return maximumWorkers;
+		}
+
+		@Override
+		public void close() {
+			executor.shutdownNow();
+			boolean interrupted = false;
+			try {
+				while (!executor.isTerminated()) {
+					try {
+						executor.awaitTermination(1, TimeUnit.SECONDS);
+					} catch (InterruptedException e) {
+						interrupted = true;
+					}
+				}
+			} finally {
+				if (interrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+	}
+
+	/** One reader owns this FIFO; encoder completion order never becomes page order. */
+	private static final class EncodingQueue implements AutoCloseable {
+		private final PageEncodingPool pool;
+		private final StreamingSink sink;
+		private final LiteralDatatypeLookup lookup;
+		private final ArrayDeque<EncodingJob> jobs = new ArrayDeque<>();
+		private long liveBytes;
+
+		private EncodingQueue(PageEncodingPool pool, StreamingSink sink, LiteralDatatypeLookup lookup) {
+			this.pool = pool;
+			this.sink = sink;
+			this.lookup = lookup;
+		}
+
+		private boolean submit(int partition, CsfPageData data, int from, int to, long rowOrdinal,
+				boolean singleRow, boolean continuation) {
+			long bytes = Math.addExact(EncodingJob.NATIVE_BYTES + 8_192L,
+					Math.multiplyExact(3L, CsfPageData.modeledCopyBytes(data, from, to)));
+			int quads = data.fiberContextStarts[data.rowFiberStarts[to]]
+					- data.fiberContextStarts[data.rowFiberStarts[from]];
+			if (bytes > pool.readerBytes || quads < 256) {
+				drain();
+				return false;
+			}
+			while (bytes > pool.readerBytes - liveBytes) {
+				drainFirst();
+			}
+			MemoryReservation reservation = pool.tryAdmit(bytes);
+			if (reservation == null) {
+				drain();
+				reservation = pool.tryAdmit(bytes);
+				if (reservation == null) {
+					return false;
+				}
+			}
+			EncodingJob job = null;
+			try {
+				job = new EncodingJob(pool, reservation, bytes, partition,
+						CsfPageData.copyRows(data, from, to), rowOrdinal, singleRow, continuation, lookup);
+				job.future = pool.executor.submit(job);
+				jobs.addLast(job);
+				liveBytes += bytes;
+				return true;
+			} catch (RuntimeException | Error failure) {
+				if (job == null) {
+					reservation.close();
+				} else {
+					job.close();
+				}
+				throw failure;
+			}
+		}
+
+		private void drain() {
+			while (!jobs.isEmpty()) {
+				drainFirst();
+			}
+		}
+
+		private void drainFirst() {
+			EncodingJob job = jobs.removeFirst();
+			try {
+				job.drain(sink);
+			} finally {
+				liveBytes -= job.modeledBytes;
+				job.close();
+			}
+		}
+
+		@Override
+		public void close() {
+			for (EncodingJob job : jobs) {
+				job.cancel();
+			}
+			while (!jobs.isEmpty()) {
+				jobs.removeFirst().close();
+			}
+			liveBytes = 0;
+		}
+	}
+
+	/** A bounded two-slot channel lets even a huge row stream its encoded extent pages to the owning reader. */
+	private static final class EncodingJob implements Runnable, PageSink, AutoCloseable {
+		private static final int SLOT_BYTES = NativeSlabAllocator.MAX_PAGE_BYTES + PackedLongVector.READ_TAIL_PADDING;
+		private static final long NATIVE_BYTES = 2L * SLOT_BYTES;
+		private final PageEncodingPool pool;
+		private final MemoryReservation reservation;
+		private final long modeledBytes;
+		private final int partition;
+		private final CsfPageData data;
+		private final long rowOrdinal;
+		private final boolean singleRow;
+		private final boolean continuation;
+		private final LiteralDatatypeLookup lookup;
+		private final ArrayDeque<EncodedPage> free = new ArrayDeque<>(2);
+		private final ArrayDeque<EncodedPage> ready = new ArrayDeque<>(2);
+		private long address;
+		private Future<?> future;
+		private boolean running;
+		private boolean finished;
+		private boolean cancelled;
+		private boolean disposed;
+		private Throwable failure;
+
+		private EncodingJob(PageEncodingPool pool, MemoryReservation reservation, long modeledBytes, int partition,
+				CsfPageData data, long rowOrdinal, boolean singleRow, boolean continuation,
+				LiteralDatatypeLookup lookup) {
+			this.pool = pool;
+			this.reservation = reservation;
+			this.modeledBytes = modeledBytes;
+			this.partition = partition;
+			this.data = data;
+			this.rowOrdinal = rowOrdinal;
+			this.singleRow = singleRow;
+			this.continuation = continuation;
+			this.lookup = lookup;
+			address = UnsafeAccess.allocate(NATIVE_BYTES);
+			try {
+				free.add(new EncodedPage(address));
+				free.add(new EncodedPage(address + SLOT_BYTES));
+			} catch (RuntimeException | Error failure) {
+				UnsafeAccess.free(address);
+				address = 0;
+				throw failure;
+			}
+		}
+
+		@Override
+		public void run() {
+			synchronized (this) {
+				if (cancelled) {
+					finished = true;
+					notifyAll();
+					return;
+				}
+				running = true;
+			}
+			pool.workerStarted();
+			try {
+				PartitionAccumulator encoder = new PartitionAccumulator(partition, this, lookup);
+				encoder.extentOpen = continuation;
+				if (singleRow) {
+					encoder.emitSingleRow(data, 0, rowOrdinal);
+				} else {
+					encoder.emitRows(data, 0, data.rowCount, rowOrdinal);
+				}
+			} catch (Throwable thrown) {
+				synchronized (this) {
+					failure = thrown;
+				}
+			} finally {
+				pool.workerFinished();
+				synchronized (this) {
+					running = false;
+					finished = true;
+					notifyAll();
+				}
+			}
+		}
+
+		@Override
+		public void emitMeasured(int ignoredPartition, CompactCsfPageEncoder encoder, CsfPageData.View input,
+				CompactCsfPageEncoder.Layout layout, long firstRowOrdinal, int uniqueRows) {
+			EncodedPage page;
+			synchronized (this) {
+				while (free.isEmpty() && !cancelled) {
+					await();
+				}
+				checkCancelled();
+				page = free.removeFirst();
+			}
+			encoder.writeNative(input, layout, page.address);
+			page.capacity = layout.capacity;
+			page.quads = layout.quadCount;
+			page.uniqueRows = uniqueRows;
+			page.fingerprint = layout.fingerprint;
+			page.continuation = (layout.flags & CompactCsfPageFormat.FLAG_CONTINUATION) != 0;
+			synchronized (this) {
+				checkCancelled();
+				ready.addLast(page);
+				notifyAll();
+			}
+		}
+
+		private void drain(StreamingSink target) {
+			while (true) {
+				EncodedPage page;
+				synchronized (this) {
+					while (ready.isEmpty() && !finished && !cancelled) {
+						await();
+					}
+					checkCancelled();
+					if (ready.isEmpty()) {
+						if (failure instanceof RuntimeException runtime) {
+							throw runtime;
+						}
+						if (failure instanceof Error error) {
+							throw error;
+						}
+						if (failure != null) {
+							throw new IllegalStateException("CSF page encoding failed", failure);
+						}
+						return;
+					}
+					page = ready.removeFirst();
+				}
+				try {
+					target.emitEncoded(partition, page);
+				} finally {
+					synchronized (this) {
+						free.addLast(page);
+						notifyAll();
+					}
+				}
+			}
+		}
+
+		private void await() {
+			try {
+				wait();
+			} catch (InterruptedException interrupted) {
+				Thread.currentThread().interrupt();
+				throw new CancellationException("CSF page pipeline interrupted");
+			}
+		}
+
+		private void checkCancelled() {
+			if (cancelled || Thread.currentThread().isInterrupted()) {
+				throw new CancellationException("CSF page pipeline cancelled");
+			}
+		}
+
+		private synchronized void cancel() {
+			cancelled = true;
+			if (future != null) {
+				future.cancel(true);
+			}
+			notifyAll();
+		}
+
+		@Override
+		public void close() {
+			cancel();
+			boolean interrupted = false;
+			synchronized (this) {
+				while (running) {
+					try {
+						wait();
+					} catch (InterruptedException e) {
+						interrupted = true;
+					}
+				}
+				if (!disposed) {
+					disposed = true;
+					UnsafeAccess.free(address);
+					address = 0;
+					reservation.close();
+				}
+			}
+			if (interrupted) {
+				Thread.currentThread().interrupt();
+			}
+		}
+
+		@Override
+		public void emit(int partition, CompactCsfPageEncoder.PageImage image, long firstRowOrdinal, int uniqueRows) {
+			throw new UnsupportedOperationException("encoding jobs use measured native pages");
+		}
+
+		@Override
+		public void finish() {
+		}
+	}
+
+	private static final class EncodedPage {
+		private final long address;
+		private int capacity;
+		private int quads;
+		private int uniqueRows;
+		private long fingerprint;
+		private boolean continuation;
+
+		private EncodedPage(long address) {
+			this.address = address;
 		}
 	}
 
@@ -1978,6 +2377,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private final PageSink sink;
 		private final BuildPlan materializationPlan;
 		private final LiteralDatatypeLookup literalDatatypeLookup;
+		private final EncodingQueue encodingQueue;
 		private PartitionAccumulator currentAccumulator;
 		private boolean rowOpen;
 		private int currentPartition;
@@ -2003,6 +2403,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			this.partitions = new PartitionAccumulator[predicateCount * PLANE_COUNT];
 			this.sink = plan == null ? new SizingSink(partitions.length) : new MaterializingSink(plan, budget);
 			this.literalDatatypeLookup = Objects.requireNonNull(literalDatatypeLookup, "literalDatatypeLookup");
+			this.encodingQueue = null;
 		}
 
 		private Builder(int predicateCount, PageSink sink) {
@@ -2010,6 +2411,11 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 
 		private Builder(int predicateCount, PageSink sink, LiteralDatatypeLookup literalDatatypeLookup) {
+			this(predicateCount, sink, literalDatatypeLookup, null);
+		}
+
+		private Builder(int predicateCount, PageSink sink, LiteralDatatypeLookup literalDatatypeLookup,
+				PageEncodingPool encodingPool) {
 			if (predicateCount < 0 || predicateCount > Integer.MAX_VALUE / PLANE_COUNT) {
 				throw new IllegalArgumentException("predicate count out of range: " + predicateCount);
 			}
@@ -2018,6 +2424,8 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			this.partitions = new PartitionAccumulator[predicateCount * PLANE_COUNT];
 			this.sink = Objects.requireNonNull(sink, "sink");
 			this.literalDatatypeLookup = literalDatatypeLookup;
+			this.encodingQueue = encodingPool == null ? null
+					: new EncodingQueue(encodingPool, (StreamingSink) sink, literalDatatypeLookup);
 		}
 
 		public void beginRow(long predicateOrdinal, int plane, long rawRowId) {
@@ -2125,6 +2533,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					partition.flushPending();
 				}
 			}
+			if (encodingQueue != null) {
+				encodingQueue.drain();
+			}
 			finishedPlanes[plane] = true;
 		}
 
@@ -2152,6 +2563,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 		@Override
 		public void close() {
+			if (encodingQueue != null) {
+				encodingQueue.close();
+			}
 			if (sink instanceof AutoCloseable closeable && !outputTransferred) {
 				try {
 					closeable.close();
@@ -2170,7 +2584,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private PartitionAccumulator partition(int index) {
 			PartitionAccumulator accumulator = partitions[index];
 			if (accumulator == null) {
-				accumulator = new PartitionAccumulator(index, sink, literalDatatypeLookup);
+				accumulator = new PartitionAccumulator(index, sink, literalDatatypeLookup, encodingQueue);
 				partitions[index] = accumulator;
 			}
 			return accumulator;
@@ -5903,10 +6317,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 		}
 
-		private void allocateInitial(CompactCsfPageEncoder.Layout firstPage) {
+		private void allocateInitial(int firstPageCapacity, int firstPageQuads) {
 			long estimate = estimatedPairs <= 0 ? 0
-					: Math.max(firstPage.capacity, (long) Math.ceil(
-							estimatedPairs * (firstPage.capacity / (double) firstPage.quadCount)));
+					: Math.max(firstPageCapacity, (long) Math.ceil(
+							estimatedPairs * (firstPageCapacity / (double) firstPageQuads)));
 			int target = estimate == 0 ? MAX_INITIAL_STAGE_BYTES
 					: (int) Math.min(MAX_INITIAL_STAGE_BYTES, estimate);
 			long minimumCharge = modeledStreamingStagingBytes(minimumStageBytes);
@@ -6002,17 +6416,29 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		@Override
 		public void emitMeasured(int partition, CompactCsfPageEncoder encoder, CsfPageData.View data,
 				CompactCsfPageEncoder.Layout layout, long firstRowOrdinal, int uniqueRowCount) {
+			boolean continuation = (layout.flags & CompactCsfPageFormat.FLAG_CONTINUATION) != 0;
+			preparePage(partition, layout.capacity, layout.quadCount, continuation);
+			encoder.writeNative(data, layout, currentChunk.address + currentChunk.used);
+			recordPage(partition, layout.capacity, layout.quadCount, layout.fingerprint, uniqueRowCount);
+		}
+
+		private void emitEncoded(int partition, EncodedPage page) {
+			preparePage(partition, page.capacity, page.quads, page.continuation);
+			UnsafeAccess.copyMemory(page.address, currentChunk.address + currentChunk.used, page.capacity);
+			recordPage(partition, page.capacity, page.quads, page.fingerprint, page.uniqueRows);
+		}
+
+		private void preparePage(int partition, int capacity, int quads, boolean continuation) {
 			if (stagingClosed) {
 				throw new IllegalStateException("CSF staging is closed");
 			}
 			if (currentChunk == null) {
-				allocateInitial(layout);
+				allocateInitial(capacity, quads);
 			}
-			boolean continuation = (layout.flags & CompactCsfPageFormat.FLAG_CONTINUATION) != 0;
 			if (stagedPages == CsfShard.MAX_PAGES) {
 				capacityFlushes++;
 				seal(partition, continuation, false);
-			} else if (!currentChunk.canFit(layout.capacity)) {
+			} else if (!currentChunk.canFit(capacity)) {
 				if (stagePolicy == null) {
 					capacityFlushes++;
 					seal(partition, continuation, false);
@@ -6021,21 +6447,22 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 					seal(partition, continuation, false);
 				}
 			}
+		}
 
+		private void recordPage(int partition, int capacity, int quads, long fingerprint, int uniqueRowCount) {
 			int page = currentChunk.pages;
 			int handle = (chunks.size() - 1) * CsfShard.MAX_PAGES + page;
-			encoder.writeNative(data, layout, currentChunk.address + currentChunk.used);
 			currentChunk.offsets[page] = currentChunk.used;
 			currentChunk.uniqueRows[page] = uniqueRowCount;
-			currentChunk.fingerprints[page] = layout.fingerprint;
+			currentChunk.fingerprints[page] = fingerprint;
 			// Sort descriptors in source order within each partition. Their low word locates the original page.
 			currentChunk.order[page] = (long) partition << Integer.SIZE | handle;
 			currentChunk.pages++;
-			currentChunk.used += layout.capacity;
+			currentChunk.used += capacity;
 			stagedPages++;
-			stagedBytes += layout.capacity;
-			encodedBytes += layout.capacity;
-			encodedPairs += layout.quadCount;
+			stagedBytes += capacity;
+			encodedBytes += capacity;
+			encodedPairs += quads;
 		}
 
 		private void seal(int nextPartition, boolean nextContinuation, boolean endOfRange) {
@@ -6481,6 +6908,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private final int partition;
 		private final PageSink sink;
 		private final CompactCsfPageEncoder encoder;
+		private final EncodingQueue encodingQueue;
 		private final CompactCsfPageEncoder.Layout layout = new CompactCsfPageEncoder.Layout();
 		private final CsfPageData pending = new CsfPageData();
 		private final CsfPageData.View pageView = new CsfPageData.View();
@@ -6493,9 +6921,15 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private boolean extentOpen;
 
 		private PartitionAccumulator(int partition, PageSink sink, LiteralDatatypeLookup literalDatatypeLookup) {
+			this(partition, sink, literalDatatypeLookup, null);
+		}
+
+		private PartitionAccumulator(int partition, PageSink sink, LiteralDatatypeLookup literalDatatypeLookup,
+				EncodingQueue encodingQueue) {
 			this.partition = partition;
 			this.sink = sink;
 			this.encoder = new CompactCsfPageEncoder(literalDatatypeLookup);
+			this.encodingQueue = encodingQueue;
 		}
 
 		void validateNextRow(long row) {
@@ -6587,6 +7021,10 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		}
 
 		private void emitRows(CsfPageData data, int fromRow, int toRow, long firstOrdinal) {
+			if (encodingQueue != null
+					&& encodingQueue.submit(partition, data, fromRow, toRow, firstOrdinal, false, false)) {
+				return;
+			}
 			while (fromRow < toRow) {
 				pageView.rows(data, fromRow, toRow);
 				if (encoder.tryMeasure(pageView, false, 0, layout)) {
@@ -6612,6 +7050,11 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private void emitSingleRow(CsfPageData data, int rowIndex, long rowOrdinal) {
 			if (rowIndex < 0 || rowIndex >= data.rowCount) {
 				throw new IllegalArgumentException("extent row is out of range");
+			}
+			if (encodingQueue != null
+					&& encodingQueue.submit(partition, data, rowIndex, rowIndex + 1, rowOrdinal, true, extentOpen)) {
+				extentOpen = true;
+				return;
 			}
 			pageView.rows(data, rowIndex, rowIndex + 1);
 			if (encoder.tryMeasure(pageView, extentOpen, 0, layout)) {

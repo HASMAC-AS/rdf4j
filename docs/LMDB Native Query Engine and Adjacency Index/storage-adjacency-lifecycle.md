@@ -52,6 +52,16 @@ There is one startup distinction. For a truly empty store, `triggerBuild()` chec
 
 Build failure, memory refusal, incomplete selected coverage, an unsupported requested plane, an old snapshot below the currently retained floor, a pending row touched by that snapshot, or a recorded gap prevents the direct representation from claiming a complete answer. Those are derived-index states; the corresponding persistent LMDB statement indexes remain available to the caller. `SHADOW` builds and can sample comparisons but does not answer the request. `PREFER` serves only shapes with the required coverage and snapshot proof, otherwise the query layer falls back. `DISABLED` does not schedule the index.
 
+### Source locality and parallel construction
+
+Repository base builds share a fair, interruptible admission permit within the JVM. A queued build acquires the permit before opening its pinned transaction family, so waiting repositories do not retain an LMDB snapshot or reserve source-reader slots. Every source plane completes before the next begins. Several readers may scan the active plane, but a moving window prevents fast readers from advancing indefinitely beyond the oldest unfinished range. This controls logical key-range locality; LMDB's physical pages need not be contiguous in key order.
+
+`buildThreads` is the total worker allowance. By default, `buildReadThreads` uses that allowance and each reader encodes its own pages directly. Lowering `buildReadThreads` reserves the remaining workers for encoding copied primitive page inputs. This mode can reduce simultaneous mapped-file reads while retaining encoding parallelism. It can also limit throughput when cursor decoding and row grouping dominate CPU time, so benchmark the setting under the repository's actual memory pressure.
+
+The optional encoding pipeline has a byte bound covering copied inputs, modeled encoding scratch, and two fixed native output slots per admitted job. Each reader drains its jobs in source order before their output enters the existing shard packer. Slow early jobs therefore cannot create an unbounded queue of completed pages. The memory account can reduce the requested buffer allowance; small jobs and declined pipeline reservations use synchronous encoding. No LMDB-backed pointer or cursor view is handed to an encoding worker. All readers and encoders finish or join before their transactions, copied inputs or native output slots are released.
+
+Legacy literal datatype proofs use a build-scoped, fixed-size primitive cache and one interruptible admission lock. Repeated proven IDs can reuse their datatype, while misses are delegated in bounded batches. Unknown or incomplete results do not establish a cached proof. The cache is optional when its memory reservation cannot be admitted. Its counters report IDs delegated to the value store, not physical disk reads: a value overlay or the OS file cache may satisfy them.
+
 ## Commit capture and immutable publication
 
 The triple-store commit listener brackets the revision bump. Before the new revision becomes visible, the adjacency bridge publishes a pending row table (or a gap marker) for readers that could observe the commit revision. After authoritative commit success, it seals the per-transaction delta and queues it for maintenance application. Maintenance publishes the applied row replacement as an immutable delta generation. A no-op statement delta can still advance the applied revision. If sealing, capture, queue handoff or application cannot preserve continuity, the store marks the first affected revision as a gap and schedules a quiescent rebuild. It does not attempt to fill a missing revision by combining old and new generations.
@@ -134,7 +144,9 @@ The remaining runtime options below are JVM system properties read once when `Lm
 | `.supernodeEdges` | 4,096 edges | Supernode/chunk sizing input. |
 | `.supernodeChunkEdges` | 4,096 edges | Chunk sizing input for supernode construction. |
 | `.supernodeTargetBytes` | 65,536 bytes | Target byte size used by supernode/chunk construction. |
-| `.buildThreads` | `max(1, processors − 1)` | Worker request, capped at the default and then by readers, useful ranges, and adjacency memory. |
+| `.buildThreads` | `max(1, processors − 1)` | Total source-reader and optional encoder-worker allowance, capped at this default. Useful source ranges, reader slots, and adjacency memory can reduce actual concurrency. |
+| `.buildReadThreads` | resolved `.buildThreads` | Maximum source readers within the active plane, capped at `.buildThreads`. Setting 1 or 2 enables the bounded pipeline when worker and memory allowance remain. |
+| `.buildBufferBytes` | 8 MiB | Maximum optional encoding-pipeline workspace, including queued output and modeled scratch. Positive bytes; the memory account may reduce it. No pipeline workspace is admitted when all workers are source readers. |
 | `.buildTargetMillis` | 43,200,000 ms (12 hours) | Positive target duration input to build policy. |
 | `.buildRetryMillis` | 60,000 ms | Positive retry delay after recoverable build failure. |
 | `.shadowSampleEvery` | 10,000 probes | Compare cadence in `SHADOW`; source can only sample requests with a transaction. |
