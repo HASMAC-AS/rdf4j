@@ -143,6 +143,21 @@ class LmdbNativeCostVectorsTest {
 	}
 
 	@Test
+	void setAtATimeFallbackPricesAllRelationsAndFiltersDespiteAnUnknownPopulation() {
+		RowState row = row(1000L);
+		ValuesPlan suffix = new ValuesPlan(new ValuesRow[] {
+				new ValuesRow(new int[] { 0 }, new long[] { 1L }),
+				new ValuesRow(new int[] { 0 }, new long[] { 2L }) });
+		MultiJoinPlan join = new MultiJoinPlan(new SlotPlan[] { UNPRICED, suffix },
+				new MaskedFilter[] { new MaskedFilter(ignored -> true, 1L) });
+		LmdbNativeCostVector work = LmdbNativeCostVectors.setAtATime(join, row, 0L, Feature.BATCH_ROW);
+		assertThat(work.expected(Feature.SCANNED_ROW)).isEqualTo(500D);
+		assertThat(work.expected(Feature.BATCH_ROW)).isGreaterThan(502D);
+		assertThat(work.expected(Feature.INTERPRETED_ROW)).isPositive();
+		assertThat(work.high(Feature.INTERPRETED_ROW)).isInfinite();
+	}
+
+	@Test
 	void aSliceCapsTheOutputEstimateEvenWhenItsInputWorkIsUnpriced() {
 		var unknown = new StatementPattern(new Var("s"), new Var("p"), new Var("o"));
 		var limited = new Slice(new Order(unknown), 3, 5);

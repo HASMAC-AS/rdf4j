@@ -1215,11 +1215,8 @@ final class LmdbNativeCostVectors {
 		for (SlotPlan child : multiJoin.children) {
 			// each relation is read with the entry bindings only; later patterns are intersected, not probed
 			total = total.plus(plan(child, row, boundMask, rowFeature));
-			double rows = rows(child, row, boundMask);
-			if (Double.isNaN(rows)) {
-				return total.plus(sweep(row, rowFeature));
-			}
-			visited += rows;
+			double rows = expectedRows(rows(child, row, boundMask), rowBounds(child, row, boundMask), row);
+			visited = Math.min(Double.MAX_VALUE, visited + rows);
 			long others = 0L;
 			for (SlotPlan other : multiJoin.children) {
 				others |= other == child ? 0L : other.producedMask();
@@ -1227,7 +1224,16 @@ final class LmdbNativeCostVectors {
 			total = total.plus(intersectionSeekPenalty(child, row, boundMask, others, rows));
 		}
 		double output = LmdbNativeWork.rowsOut(multiJoin, row, boundMask);
-		return total.plus(perRow(rowFeature, Double.isNaN(output) ? visited : output));
+		double expected = Double.isFinite(output) ? output : visited;
+		LmdbNativeWork.RowBounds bounds = rowBounds(multiJoin, row, boundMask);
+		total = total.plus(boundedRows(rowFeature, expected, bounds));
+		// Fallback set-at-a-time quotes lack a physical filter placement proof. Do not claim that the
+		// final output population is an upper bound on the number of predicate evaluations.
+		for (MaskedFilter filter : multiJoin.filters) {
+			total = total.plus(expectationOnly(LmdbNativePlanExecutionProfile.nativeFilter(filter.filter, row,
+					boundMask | produced, expected, LmdbNativeWork.RowBounds.UNKNOWN)));
+		}
+		return total;
 	}
 
 	/**
@@ -1238,7 +1244,8 @@ final class LmdbNativeCostVectors {
 	 */
 	private static LmdbNativeCostVector intersectionSeekPenalty(SlotPlan child, RowState row, long boundMask,
 			long producedByOthers, double rows) {
-		if (!(child instanceof PatternPlan pattern) || pattern.accessProfile == null || !(rows > 0D)) {
+		if (!(child instanceof PatternPlan pattern) || pattern.accessProfile == null
+				|| pattern.knownEmptyProbe(row, boundMask)) {
 			return LmdbNativeCostVector.zero();
 		}
 		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(pattern, row == null ? null : row.source);
@@ -1246,21 +1253,24 @@ final class LmdbNativeCostVectors {
 			return LmdbNativeCostVector.zero();
 		}
 		LmdbNativeCostVector penalty = LmdbNativeCostVector.zero();
-		for (Term term : new Term[] { pattern.s, pattern.o }) {
-			if (!term.hasSlot() || (boundMask & (1L << term.slot)) != 0L) {
+		long priced = boundMask;
+		for (Term term : new Term[] { pattern.s, pattern.p, pattern.o, pattern.c }) {
+			if (!term.hasSlot() || term.isConstant() || (priced & (1L << term.slot)) != 0L) {
 				continue;
 			}
 			// only a slot another pattern also produces is a join variable this relation is intersected on
 			if ((producedByOthers & (1L << term.slot)) == 0L) {
 				continue;
 			}
+			priced |= 1L << term.slot;
 			LmdbNativeAccessFacts.Quote keyed = facts.quote(pattern.physicalMask(boundMask | (1L << term.slot)));
 			if (keyed.selectedSource() == LmdbNativeAccessFacts.Source.ADJACENCY) {
 				continue;
 			}
 			if (keyed.prefixMask() <= 0 || keyed.residualFields() > 0) {
 				// every intersection step re-walks the range the index cannot seek into
-				penalty = penalty.plus(perRow(Feature.SCANNED_ROW, rows * keyed.scannedRows()));
+				penalty = penalty.plus(LmdbNativeCostVector.bounds(Feature.SCANNED_ROW, 0D,
+						multiply(rows, keyed.scannedRows()), LmdbNativeCostQuote.UNBOUNDED_COUNT));
 			}
 		}
 		return penalty;
