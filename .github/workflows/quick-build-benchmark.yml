@@ -1,0 +1,99 @@
+name: Fork quick build benchmark
+
+on:
+  push:
+    branches: [GH-0000-quick-build-measurement]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-quick-build-measurement
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    if: github.repository == 'HASMAC-AS/rdf4j'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      BASELINE_REF: 7d99941763c310a835844b7217dfab7a82296d3b
+      PACKAGING_REF: 0ceb0107eb92e67fb0ff46eb05f6f3cebfe5adaa
+      CANDIDATE_REF: 08da7be21ed628e090ca690dc4025e87d0782584
+      MAVEN_OPTS: -Xmx2g -XX:ActiveProcessorCount=4
+      JAVA_TOOL_OPTIONS: ''
+      JDK_JAVA_OPTIONS: ''
+      _JAVA_OPTIONS: ''
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/site/
+      - uses: actions/setup-java@v6.0.1
+        with:
+          distribution: temurin
+          java-version: '25.0.5+8'
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: '22'
+      - name: Install verified Maven and preserve benchmark helpers
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$BASELINE_REF" "$PACKAGING_REF" "$CANDIDATE_REF"
+          mkdir -p "$RUNNER_TEMP/quick-helpers" "$RUNNER_TEMP/quick-evidence"
+          cp scripts/quick-build-benchmark/*.py "$RUNNER_TEMP/quick-helpers/"
+          archive=apache-maven-3.9.16-bin.tar.gz
+          url="https://downloads.apache.org/maven/maven-3/3.9.16/binaries/$archive"
+          curl --fail --silent --show-error --location --retry 3 "$url" -o "$RUNNER_TEMP/$archive"
+          curl --fail --silent --show-error --location --retry 3 "$url.sha512" -o "$RUNNER_TEMP/$archive.sha512"
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import hashlib, json, pathlib, re, sys
+          root = pathlib.Path(sys.argv[1])
+          archive = root / 'apache-maven-3.9.16-bin.tar.gz'
+          expected = re.search(r'\b[0-9a-fA-F]{128}\b', (root / (archive.name + '.sha512')).read_text())
+          with archive.open('rb') as stream:
+              actual = hashlib.file_digest(stream, 'sha512').hexdigest()
+          if expected is None or actual != expected.group().lower():
+              raise SystemExit('Official Maven archive SHA-512 verification failed')
+          (root / 'quick-evidence' / 'maven-download.json').write_text(json.dumps({'url': 'https://downloads.apache.org/maven/maven-3/3.9.16/binaries/' + archive.name, 'sha512': actual}, indent=2) + '\n')
+          PY
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          printf '%s\n' "$RUNNER_TEMP/apache-maven-3.9.16/bin" >> "$GITHUB_PATH"
+      - name: Warm, measure serial builds, and validate artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/quick-helpers/run_benchmark.py" \
+            --root "$GITHUB_WORKSPACE" \
+            --evidence "$RUNNER_TEMP/quick-evidence" \
+            --baseline "$BASELINE_REF" --packaging "$PACKAGING_REF" --candidate "$CANDIDATE_REF"
+      - name: Publish benchmark summary
+        if: always()
+        shell: bash
+        run: |
+          if test -f "$RUNNER_TEMP/quick-evidence/summary.md"; then
+            cat "$RUNNER_TEMP/quick-evidence/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if test -f "$RUNNER_TEMP/quick-evidence/result.json"; then
+            printf '\n## Validation result\n\n```json\n' >> "$GITHUB_STEP_SUMMARY"
+            cat "$RUNNER_TEMP/quick-evidence/result.json" >> "$GITHUB_STEP_SUMMARY"
+            printf '\n```\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quick-build-benchmark-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/quick-evidence/**/*.json
+            ${{ runner.temp }}/quick-evidence/**/*.log
+            ${{ runner.temp }}/quick-evidence/**/*.md
+            ${{ runner.temp }}/quick-evidence/**/*.xml
+            ${{ runner.temp }}/quick-evidence/**/*.txt
+          if-no-files-found: warn
+          retention-days: 3
+
