@@ -46,6 +46,9 @@ class LmdbNativeJoinCandidateSelectionTest {
 			hashes.when(() -> LmdbNativeHashJoin.proposals(plan, row, 1)).thenReturn(List.of(hash));
 			merges.when(() -> LmdbNativeMergeJoin.tryOpen(plan, row, 1)).thenReturn(mergeCursor);
 			hashes.when(() -> LmdbNativeHashJoin.tryOpen(plan, row, 1)).thenReturn(hashCursor);
+			hashes.when(() -> LmdbNativeHashJoin.batchFallbackQuote(plan, row, 1))
+					.thenReturn(LmdbNativeCostQuote.streaming(
+							LmdbNativeCostVector.point(Feature.BATCH_ROW, 2_000D), 100D));
 			assertThat(plan.openBatch(row, 1)).isSameAs(hashCursor);
 		}
 	}

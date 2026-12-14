@@ -153,7 +153,25 @@ final class MultiJoinPlan implements SlotPlan {
 		if (wildcard != null) {
 			return wildcard;
 		}
-		return LmdbNativeJoinProposals.open(batchProposals(row, capacity), row);
+		List<LmdbNativeStrategyProposal<BatchCursor>> proposals = batchProposals(row, capacity);
+		if (proposals.isEmpty()) {
+			return null;
+		}
+		try {
+			// Composed batch consumers do not pass through the root's separate nested-loop offer.
+			// Compare the same row-to-batch adapter they would otherwise use after a direct decline.
+			LmdbNativeCostQuote fallback = LmdbNativeHashJoin.batchFallbackQuote(this, row, capacity);
+			proposals.add(new LmdbNativeStrategyProposal<BatchCursor>(
+					() -> new RowBatchCursor(open(row), row), LmdbNativeWork.UNKNOWN, LmdbNativeWork.ZERO,
+					fallback.outputRows(), "batch(chain)", () -> {
+					}).withCostQuote(fallback));
+		} catch (RuntimeException | Error failure) {
+			for (LmdbNativeStrategyProposal<BatchCursor> proposal : proposals) {
+				KernelRuntime.closeResource(proposal, failure);
+			}
+			throw failure;
+		}
+		return LmdbNativeJoinProposals.open(proposals, row);
 	}
 
 	/** Compare physical join quotes under the caller's demand before constructing a batch cursor. */
