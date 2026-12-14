@@ -27,9 +27,11 @@ import java.util.OptionalLong;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -284,7 +286,8 @@ class LmdbNativeHashJoinCostCompletenessTest {
 					.thenReturn(plan);
 			var quote = LmdbNativeKernelHashCostQuote.quote(fixture.join, fixture.row, Feature.GENERATED_ROW,
 					100D, 8);
-			assertThat(quote).as("an entry binding outside both patterns does not change the private build").isNotNull();
+			assertThat(quote).as("an entry binding outside both patterns does not change the private build")
+					.isNotNull();
 			assertThat(quote.startup().expected(Feature.HASH_BUILD_ROW)).isEqualTo(100D);
 		}
 	}
@@ -303,6 +306,30 @@ class LmdbNativeHashJoinCostCompletenessTest {
 					.as("the expected cap refusal retries the ordinary producer without probing the discarded table")
 					.isZero();
 			assertThat(quote.total().expected(Feature.GENERATED_ROW)).isPositive();
+		}
+	}
+
+	@Test
+	void aRangedKernelProbePaysForItsScanBufferBeforeEmittingDuplicates() {
+		Fixture fixture = fixture(100D, 1_000D, false);
+		fixture.source.leftFanout = 100D;
+		fixture.source.rightFanout = 1_000D;
+		PatternPlan probe = new PatternPlan(Term.slot(0), Term.constant(RIGHT), Term.slot(2), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, null, "spoc", new LmdbKeyRange(null, null, "spoc"),
+				1_000D, fixture.source.profile);
+		MultiJoinPlan join = new MultiJoinPlan(new SlotPlan[] { fixture.left, probe }, new MaskedFilter[0]);
+		var plan = new LmdbNativeHashJoin.KernelHashPlan(probe, fixture.left, new int[] { 0 }, 1_000_000, 100D);
+		try (var lowering = mockStatic(LmdbNativeKernelLowering.class)) {
+			lowering.when(() -> LmdbNativeKernelLowering.preferredRowHashPlan(join, fixture.row)).thenReturn(plan);
+			lowering.when(LmdbNativeKernelLowering::scanSourcesEnabled).thenReturn(true);
+			var quote = LmdbNativeKernelHashCostQuote.quote(join, fixture.row, Feature.GENERATED_ROW, 100_000D, 8);
+			var first = quote.forSlice(1D);
+			assertThat(first.expected(Feature.DECODED_ROW) - quote.startup().expected(Feature.DECODED_ROW))
+					.as("ScanQuad fills 256 raw probe rows before the first duplicate chain can fill the output buffer")
+					.isGreaterThanOrEqualTo(KernelRuntime.SCAN_BATCH_ROWS);
+			assertThat(first.expected(Feature.HASH_PROBE))
+					.as("prefetched raw rows have not all executed their hash lookup")
+					.isEqualTo(1D);
 		}
 	}
 
