@@ -218,6 +218,7 @@ final class LmdbNativePlanExecutionProfile {
 		if (plan instanceof FilterPlan filter) {
 			return price(filter.arg, mask, assuredMask)
 					.plus(LmdbNativeCostVectors.perInputRow(Feature.INTERPRETED_ROW, 1D, filter.arg, row, mask))
+					.plus(NativeScalarCosts.forInput(scalarFilter(filter.filter), filter.arg, row, mask))
 					.plus(LmdbNativeCostVectors.expectationOnly(
 							witness(filter.filter, rows(filter.arg, mask), mask | filter.arg.producedMask(),
 									assuredAfter(filter.arg, mask, assuredMask))));
@@ -447,8 +448,17 @@ final class LmdbNativePlanExecutionProfile {
 		return total;
 	}
 
+	private LmdbNativeCostVector scalarFilter(NativeBooleanFilter filter) {
+		LmdbNativeCostVector scalar = NativeScalarCosts.additionalFilter(filter);
+		return cursorPremium ? scaleInterpreted(scalar, 1D / GENERIC_ROW_PREMIUM) : scalar;
+	}
+
 	private LmdbNativeCostVector filter(NativeBooleanFilter filter, double rows, long mask, long assuredMask) {
-		return perRow(Feature.INTERPRETED_ROW, rows)
+		LmdbNativeCostVector scalar = scalarFilter(filter);
+		LmdbNativeCostVector work = Double.isFinite(rows) ? scalar.scale(rows)
+				: LmdbNativeCostVectors.repeated(scalar, perRow(Feature.INTERPRETED_ROW, rows)
+						.expected(Feature.INTERPRETED_ROW), LmdbNativeWork.RowBounds.UNKNOWN);
+		return perRow(Feature.INTERPRETED_ROW, rows).plus(work)
 				.plus(LmdbNativeCostVectors.expectationOnly(witness(filter, rows, mask, assuredMask)));
 	}
 

@@ -482,7 +482,9 @@ final class LmdbNativeCostVectors {
 		}
 		if (plan instanceof FilterPlan filter) {
 			return plan(filter.arg, row, boundMask, rowFeature)
-					.plus(perInputRow(Feature.INTERPRETED_ROW, 1D, filter.arg, row, boundMask));
+					.plus(LmdbNativePlanExecutionProfile.nativeFilter(filter.filter, row,
+							boundMask | filter.arg.producedMask(), rows(filter.arg, row, boundMask),
+							rowBounds(filter.arg, row, boundMask)));
 		}
 		if (plan instanceof ExtensionPlan extension) {
 			return plan(extension.arg, row, boundMask, rowFeature)

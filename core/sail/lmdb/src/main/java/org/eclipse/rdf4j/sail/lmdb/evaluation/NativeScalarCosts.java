@@ -90,6 +90,12 @@ final class NativeScalarCosts {
 		}
 	}
 
+	/** Work inside a known filter callback, beyond the per-candidate dispatch already priced by its caller. */
+	static LmdbNativeCostVector additionalFilter(NativeBooleanFilter filter) {
+		ScalarWork scalar = filter.scalarWork();
+		return scalar == null ? LmdbNativeCostVector.zero() : scalar.features();
+	}
+
 	static ScalarWork filterWork(NativeScalarPlan scalar) {
 		return scalar == null ? null : analyze(scalar, true);
 	}

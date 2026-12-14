@@ -200,6 +200,33 @@ class NativeScalarCostsTest {
 	}
 
 	@Test
+	void filterCallbacksPayForKnownScalarOperationsAndDecodes() {
+		RowState row = row(new StatsSource(100L));
+		NativeBooleanFilter cheap = ignored -> true;
+		NativeBooleanFilter lexical = cheap.plannedBy(
+				NativeScalarPlan.value(lexical(), name -> 0, false, 0L, false, false));
+		SlotPlan input = values(3);
+		SlotPlan baseline = new FilterPlan(input, cheap, 1L);
+		SlotPlan filtered = new FilterPlan(input, lexical, 1L);
+		for (Mode mode : Mode.values()) {
+			LmdbNativeCostVector base = LmdbNativePlanExecutionProfile.profile(baseline, row, 0L, mode);
+			LmdbNativeCostVector actual = LmdbNativePlanExecutionProfile.profile(filtered, row, 0L, mode);
+			assertThat(actual.expected(Feature.INTERPRETED_ROW) - base.expected(Feature.INTERPRETED_ROW))
+					.isCloseTo(9D, offset(1e-10));
+			assertThat(actual.expected(Feature.DECODED_ROW) - base.expected(Feature.DECODED_ROW))
+					.isEqualTo(3D);
+		}
+		MultiJoinPlan join = new MultiJoinPlan(new SlotPlan[] { input },
+				new MaskedFilter[] { new MaskedFilter(lexical, 1L) });
+		for (SlotPlan plan : List.of(filtered, join)) {
+			LmdbNativeCostVector actual = LmdbNativeCostVectors.plan(plan, row, 0L, Feature.BATCH_ROW);
+			assertThat(actual.expected(Feature.INTERPRETED_ROW)).isEqualTo(12D);
+			assertThat(actual.expected(Feature.DECODED_ROW)).isEqualTo(3D);
+			assertThat(actual.high(Feature.INTERPRETED_ROW)).isInfinite();
+		}
+	}
+
+	@Test
 	void physicalPlanQuotesPreserveNestedAndEmptyExpressionPopulations() {
 		RowState row = row(new StatsSource(100L));
 		SlotPlan first = new ExtensionPlan(values(2), new CopyBinding[] { copy(lexical()) });
