@@ -441,7 +441,8 @@ final class LmdbNativeHashJoin {
 		if (expectedRefusal && build instanceof PatternPlan) {
 			// The next matching row proves overflow, but the raw sweep has already filled a complete input batch.
 			// Residual index visits may still precede that row, so only the expectation earns a prefix discount.
-			buildAccess = expectedBuildPrefix(buildAccess, Math.min(1D, (rowCap + 1D) / buildRows));
+			buildAccess = expectedBuildPrefix(buildAccess, Math.min(1D, (rowCap + 1D) / buildRows),
+					NativeBatch.DEFAULT_ROWS);
 		}
 		var inserted = new LmdbNativeWork.RowBounds(0D, Math.min(rowCap, buildBounds.high()));
 		var startup = buildAccess
@@ -494,18 +495,35 @@ final class LmdbNativeHashJoin {
 		return matches.high() == 0D ? quote.withOutputRows(0D).withProvenEmptyOutput() : quote;
 	}
 
-	private static LmdbNativeCostVector expectedBuildPrefix(LmdbNativeCostVector full, double fraction) {
+	/** Price raw prefetch independently of the per-row continuation that discovers a refused insertion. */
+	static LmdbNativeCostVector expectedBuildPrefix(LmdbNativeCostVector full, double fraction, int rawBatchRows) {
+		double sourceFraction = fraction;
+		double decoded = full.expected(LmdbNativeCostVector.Feature.DECODED_ROW);
+		if (rawBatchRows > 1 && decoded > 0D) {
+			// Buffers contain returned quads. Scale raw residual visits and skip seeks by the same rounded prefix,
+			// rather than independently rounding their much larger populations to the number of returned rows.
+			double prefetched = Math.ceil(decoded * fraction / rawBatchRows) * rawBatchRows;
+			sourceFraction = Math.min(1D, prefetched / decoded);
+		}
+		if (full.expected(LmdbNativeCostVector.Feature.SORT_N_LOG2_N) > 0D) {
+			// A blocking source sort reads its complete input before its first returned quad.
+			sourceFraction = 1D;
+		}
 		var result = LmdbNativeCostVector.builder();
 		for (var feature : LmdbNativeCostVector.Feature.values()) {
 			double expected = full.expected(feature);
 			switch (feature) {
-			case OPEN, INDEX_SEEK, BRANCH_OPEN, SORT_N_LOG2_N:
-				break; // Opening and any blocking sort precede the first insertion.
+			case OPEN, BRANCH_OPEN, SORT_N_LOG2_N:
+				break;
+			case INDEX_SEEK:
+				double positioning = full.low(feature);
+				expected = positioning + (expected - positioning) * sourceFraction;
+				break;
 			case SCANNED_ROW, DECODED_ROW:
-				expected = Math.min(expected,
-						Math.ceil(expected * fraction / NativeBatch.DEFAULT_ROWS) * NativeBatch.DEFAULT_ROWS);
+				expected *= sourceFraction;
 				break;
 			default:
+				// Binding/dispatch stops at the cap+1 continuation even when raw quads were prefetched beyond it.
 				expected *= fraction;
 				break;
 			}

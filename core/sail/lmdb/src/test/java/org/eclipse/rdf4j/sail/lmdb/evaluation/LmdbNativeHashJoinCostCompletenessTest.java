@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
@@ -287,7 +288,8 @@ class LmdbNativeHashJoinCostCompletenessTest {
 					.thenReturn(plan);
 			var quote = LmdbNativeKernelHashCostQuote.quote(fixture.join, fixture.row, Feature.GENERATED_ROW,
 					100D, 8);
-			assertThat(quote).as("an entry binding outside both patterns does not change the private build").isNotNull();
+			assertThat(quote).as("an entry binding outside both patterns does not change the private build")
+					.isNotNull();
 			assertThat(quote.startup().expected(Feature.HASH_BUILD_ROW)).isEqualTo(100D);
 		}
 	}
@@ -355,8 +357,8 @@ class LmdbNativeHashJoinCostCompletenessTest {
 					100_000D, 8);
 			assertThat(quote.forSlice(1D).expected(Feature.DECODED_ROW)
 					- quote.startup().expected(Feature.DECODED_ROW))
-					.as("a known unavailable adjacency still causes the ScanQuad 256-row raw prefetch")
-					.isGreaterThanOrEqualTo(KernelRuntime.SCAN_BATCH_ROWS);
+							.as("a known unavailable adjacency still causes the ScanQuad 256-row raw prefetch")
+							.isGreaterThanOrEqualTo(KernelRuntime.SCAN_BATCH_ROWS);
 			assertThat(quote.forSlice(1D).expected(Feature.HASH_PROBE)).isEqualTo(1D);
 		}
 	}
@@ -373,7 +375,8 @@ class LmdbNativeHashJoinCostCompletenessTest {
 					estimate, 8);
 			assertThat(quote).isNotNull();
 			assertThat(quote.outputRows()).isZero();
-			assertThat(quote.outputProvenEmpty()).as("a captured exact predicate count is stronger than a sample").isTrue();
+			assertThat(quote.outputProvenEmpty()).as("a captured exact predicate count is stronger than a sample")
+					.isTrue();
 			assertThat(quote.total().high(Feature.OUTPUT_MATERIALIZATION)).isZero();
 			assertThat(quote.forSlice(1D).high(Feature.OUTPUT_MATERIALIZATION)).isZero();
 			assertThat(quote.total().expected(Feature.HASH_PROBE))
@@ -410,6 +413,68 @@ class LmdbNativeHashJoinCostCompletenessTest {
 		assertThat(quote.startup().expected(Feature.SCANNED_ROW))
 				.as("correcting matching rows must preserve the full residual sweep")
 				.isEqualTo(fixture.source.profile.entries());
+	}
+
+	@Test
+	void aRefusedAdjacencyBuildDoesNotPayForAScanPrefetch() {
+		Fixture fixture = fixture(100D, 1_000D, false);
+		var adjacencyProfile = new NativeLmdbQuerySource.IndexAccessProfile(100_000L, 1,
+				new int[StatementOrder.values().length + 1][16], true, -1L, -1L, -1L);
+		PatternPlan build = pattern(LEFT, 1, Term.unbound(), 100D, adjacencyProfile);
+		MultiJoinPlan join = new MultiJoinPlan(new SlotPlan[] { build, fixture.right }, new MaskedFilter[0]);
+		var plan = new LmdbNativeHashJoin.KernelHashPlan(fixture.right, build, new int[] { 0 }, 3, 100D);
+		try (var lowering = mockStatic(LmdbNativeKernelLowering.class)) {
+			lowering.when(LmdbNativeKernelLowering::scanSourcesEnabled).thenReturn(true);
+			var quote = LmdbNativeKernelHashCostQuote.quote(join, plan, fixture.row, Feature.GENERATED_ROW, 100D, 8);
+			assertThat(quote.startup().expected(Feature.DECODED_ROW))
+					.as("the preferred adjacency invokes its build continuation per row and refuses the fourth row")
+					.isEqualTo(4D);
+			assertThat(quote.startup().expected(Feature.HASH_BUILD_ROW)).isEqualTo(3D);
+			assertThat(quote.startup().high(Feature.DECODED_ROW))
+					.as("a bind-time scan retry still retains the complete physical read ceiling")
+					.isGreaterThanOrEqualTo(adjacencyProfile.entries());
+		}
+	}
+
+	@Test
+	void refusedBufferedBuildsPreserveTheirResidualReadDensity() {
+		System.setProperty(LmdbNativeHashJoin.MAX_BUILD_ROWS_PROPERTY, "3");
+		Fixture fixture = fixture(1_000D, 10_000D, false);
+		var plan = new LmdbNativeHashJoin.KernelHashPlan(fixture.right, fixture.left, new int[] { 0 }, 3, 1_000D);
+		try (var lowering = mockStatic(LmdbNativeKernelLowering.class)) {
+			lowering.when(LmdbNativeKernelLowering::scanSourcesEnabled).thenReturn(true);
+			var kernel = LmdbNativeKernelHashCostQuote.quote(fixture.join, plan, fixture.row, Feature.GENERATED_ROW,
+					1_000D, 8);
+			var batch = LmdbNativeHashJoin.costQuote(fixture.join, fixture.right, fixture.left, fixture.row, 8);
+			double kernelFraction = KernelRuntime.SCAN_BATCH_ROWS / 1_000D;
+			double batchFraction = Math.min(1D, NativeBatch.DEFAULT_ROWS / 1_000D);
+			assertAll(
+					() -> assertThat(kernel.startup().expected(Feature.GENERATED_ROW))
+							.as("only four prefetched quads execute the kernel build continuation before refusal")
+							.isEqualTo(4D),
+					() -> assertThat(batch.startup().expected(Feature.BATCH_ROW))
+							.as("the raw batch is filled first, but only four quads are bound before refusal")
+							.isEqualTo(4D),
+					() -> assertThat(kernel.startup().expected(Feature.DECODED_ROW))
+							.isEqualTo(KernelRuntime.SCAN_BATCH_ROWS),
+					() -> assertThat(kernel.startup().expected(Feature.SCANNED_ROW))
+							.as("the returned-quad prefetch retains the same residual visits per decoded match")
+							.isEqualTo(fixture.source.profile.entries() * kernelFraction),
+					() -> assertThat(kernel.startup().expected(Feature.INDEX_SEEK))
+							.as("one fixed position plus the residual skip seeks of the prefetched prefix")
+							.isEqualTo(1D + LmdbNativeAccessFacts.RESIDUAL_SEEK_SHARE
+									* fixture.source.profile.entries() * kernelFraction),
+					() -> assertThat(batch.startup().expected(Feature.DECODED_ROW))
+							.isEqualTo(1_000D * batchFraction),
+					() -> assertThat(batch.startup().expected(Feature.SCANNED_ROW))
+							.as("the batch hash sweep also fills returned quads, not a batch of raw residual visits")
+							.isEqualTo(fixture.source.profile.entries() * batchFraction));
+			for (var quote : List.of(kernel, batch)) {
+				assertThat(quote.startup().expected(Feature.HASH_BUILD_ROW)).isEqualTo(3D);
+				assertThat(quote.startup().high(Feature.SCANNED_ROW))
+						.isGreaterThanOrEqualTo(fixture.source.profile.entries());
+			}
+		}
 	}
 
 	@Test
@@ -503,7 +568,8 @@ class LmdbNativeHashJoinCostCompletenessTest {
 		@Override
 		public OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
 			return predicate == LEFT && bySubject && leftExactDomain >= 0L
-					? OptionalLong.of(leftExactDomain) : OptionalLong.empty();
+					? OptionalLong.of(leftExactDomain)
+					: OptionalLong.empty();
 		}
 
 		@Override
@@ -527,7 +593,8 @@ class LmdbNativeHashJoinCostCompletenessTest {
 				public long[] next() {
 					while (index < quads.length) {
 						long[] next = quads[index++];
-						if (next[1] != emptyPredicate && matches(subj, next[0]) && matches(pred, next[1]) && matches(obj, next[2])
+						if (next[1] != emptyPredicate && matches(subj, next[0]) && matches(pred, next[1])
+								&& matches(obj, next[2])
 								&& matches(context, next[3])) {
 							return next;
 						}
