@@ -109,7 +109,7 @@ final class LmdbNativeHashJoin {
 	}
 
 	static BatchCursor tryOpen(MultiJoinPlan plan, RowState row, int capacity) {
-		Candidate candidate = tryPlan(plan, row);
+		Candidate candidate = selectCandidate(plan, candidates(plan, row), row, capacity);
 		return candidate == null ? null : candidate.open(plan, row, capacity);
 	}
 
@@ -127,7 +127,7 @@ final class LmdbNativeHashJoin {
 			// Tuple selections are not yet represented; an embedded payload filter consumes that tuple now.
 			scalarDemand |= filter.mask;
 		}
-		Candidate candidate = tryPlan(plan, row);
+		Candidate candidate = selectCandidate(plan, candidates(plan, row), row, capacity);
 		if (candidate == null)
 			return null;
 		long payloadMask = candidate.build.producedMask() & ~HashJoinBatchCursor.maskOf(candidate.keySlots);
@@ -160,7 +160,19 @@ final class LmdbNativeHashJoin {
 	 */
 	static BatchCursor tryOpenBushy(JoinPlan plan, RowState row, int capacity) {
 		Candidate candidate = tryPlanBushy(plan, row);
+		if (candidate != null) {
+			candidate = selectCandidate(plan, List.of(candidate), row, capacity);
+		}
 		return candidate == null ? null : candidate.openBushy(plan, row, capacity);
+	}
+
+	/** A legal bushy build, deferred so a caller can compare it with its other physical alternatives. */
+	static LmdbNativeStrategyProposal<BatchCursor> proposeBushy(JoinPlan plan, RowState row, int capacity) {
+		Candidate candidate = tryPlanBushy(plan, row);
+		return candidate == null ? null
+				: new LmdbNativeStrategyProposal<>(() -> candidate.openBushy(plan, row, capacity), candidate.estCost,
+						LmdbNativeAttemptMetrics.PATH_BATCH + "(hash,bushy)")
+								.withCostQuote(costQuote(plan, candidate.probe, candidate.build, row, capacity));
 	}
 
 	private static Candidate tryPlanBushy(JoinPlan plan, RowState row) {
@@ -173,15 +185,12 @@ final class LmdbNativeHashJoin {
 		}
 		PatternPlan probe;
 		SlotPlan build;
-		boolean probeIsLeft;
 		if (plan.left instanceof PatternPlan && !(plan.right instanceof PatternPlan)) {
 			probe = (PatternPlan) plan.left;
 			build = plan.right;
-			probeIsLeft = true;
 		} else if (plan.right instanceof PatternPlan && !(plan.left instanceof PatternPlan)) {
 			probe = (PatternPlan) plan.right;
 			build = plan.left;
-			probeIsLeft = false;
 		} else {
 			return reject(row, "bushy-shape");
 		}
@@ -214,20 +223,15 @@ final class LmdbNativeHashJoin {
 			}
 			remaining &= remaining - 1;
 		}
-		double probeRows = probe.estimateForBoundMask(row.boundMask(), row.source);
-		double buildRows = LmdbNativeWork.rowsOut(build, row, row.boundMask());
-		long minimumRows = Long.getLong(MIN_ROWS_PROPERTY, DEFAULT_MIN_ROWS);
-		if (probeRows < minimumRows) {
+		double probeRows = expectedRows(probe, row);
+		double buildRows = expectedRows(build, row);
+		if (probeRows < Long.getLong(MIN_ROWS_PROPERTY, 0L)) {
 			return reject(row, "below-min-rows");
 		}
-		double hashCost = LmdbNativeWork.batchCost(probeRows, buildRows);
-		double outerRows = probeIsLeft ? probeRows : buildRows;
-		double indexNestedLoopCost = outerRows * RuntimeBuildAdmission.SEEK_WORK_UNITS;
-		if (!Double.isFinite(hashCost) || !(hashCost < indexNestedLoopCost)) {
-			return reject(row, "higher-cost");
-		}
-		return new Candidate(probe, build, slotsOf(keyMask),
-				Integer.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS), hashCost, buildRows);
+		Candidate candidate = new Candidate(probe, build, slotsOf(keyMask),
+				Integer.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS),
+				Math.min(Double.MAX_VALUE, probeRows + buildRows), buildRows);
+		return preflightPossible(candidate, false) ? candidate : reject(row, "preflight-bytes");
 	}
 
 	static LmdbNativeStrategyProposal<BatchCursor> propose(MultiJoinPlan plan, RowState row, int capacity) {
@@ -239,36 +243,82 @@ final class LmdbNativeHashJoin {
 	 * mandatory startup, payload width, and cost under a consumer limit are different.
 	 */
 	static List<LmdbNativeStrategyProposal<BatchCursor>> proposals(MultiJoinPlan plan, RowState row, int capacity) {
-		Candidate candidate = tryPlan(plan, row, false);
-		if (candidate == null) {
-			return List.of();
-		}
-		Candidate reversed = new Candidate((PatternPlan) candidate.build, candidate.probe, candidate.keySlots,
-				candidate.maxBuildRows, candidate.estCost,
-				expectedRows(candidate.probe, row));
 		List<LmdbNativeStrategyProposal<BatchCursor>> proposals = new ArrayList<>(2);
-		// Equal physical prices keep registration order. Prefer the smaller table without inventing a
-		// nanoseconds-per-byte coefficient or excluding the other legal direction.
-		if (buildBytes(reversed) < buildBytes(candidate)) {
-			addProposal(proposals, plan, reversed, row, capacity);
-			addProposal(proposals, plan, candidate, row, capacity);
-		} else {
-			addProposal(proposals, plan, candidate, row, capacity);
-			addProposal(proposals, plan, reversed, row, capacity);
+		for (Candidate candidate : candidates(plan, row)) {
+			String buildSide = candidate.build == plan.children[0] ? "left" : "right";
+			proposals.add(new LmdbNativeStrategyProposal<>(() -> candidate.open(plan, row, capacity), candidate.estCost,
+					LmdbNativeAttemptMetrics.PATH_BATCH + "(hash,build=" + buildSide + ")")
+							.withCostQuote(costQuote(plan, candidate.probe, candidate.build, row, capacity)));
 		}
 		return List.copyOf(proposals);
 	}
 
-	private static void addProposal(List<LmdbNativeStrategyProposal<BatchCursor>> proposals, MultiJoinPlan plan,
-			Candidate candidate, RowState row, int capacity) {
-		double probeRows = expectedRows(candidate.probe, row);
-		if (probeRows < Long.getLong(MIN_ROWS_PROPERTY, 0L) || !preflightPossible(candidate, false)) {
-			return;
+	private static List<Candidate> candidates(MultiJoinPlan plan, RowState row) {
+		Candidate candidate = candidate(plan, row);
+		if (candidate == null) {
+			return List.of();
 		}
-		String buildSide = candidate.build == plan.children[0] ? "left" : "right";
-		proposals.add(new LmdbNativeStrategyProposal<>(() -> candidate.open(plan, row, capacity), candidate.estCost,
-				LmdbNativeAttemptMetrics.PATH_BATCH + "(hash,build=" + buildSide + ")")
-						.withCostQuote(costQuote(plan, candidate.probe, candidate.build, row, capacity)));
+		Candidate reversed = new Candidate((PatternPlan) candidate.build, candidate.probe, candidate.keySlots,
+				candidate.maxBuildRows, candidate.estCost, expectedRows(candidate.probe, row));
+		List<Candidate> candidates = new ArrayList<>(2);
+		// Equal physical prices keep registration order. Prefer the smaller table without inventing a
+		// nanoseconds-per-byte coefficient or excluding the other legal direction.
+		if (buildBytes(reversed) < buildBytes(candidate)) {
+			addCandidate(candidates, reversed, row);
+			addCandidate(candidates, candidate, row);
+		} else {
+			addCandidate(candidates, candidate, row);
+			addCandidate(candidates, reversed, row);
+		}
+		return candidates;
+	}
+
+	private static void addCandidate(List<Candidate> candidates, Candidate candidate, RowState row) {
+		if (expectedRows(candidate.probe, row) >= Long.getLong(MIN_ROWS_PROPERTY, 0L)
+				&& preflightPossible(candidate, false)) {
+			candidates.add(candidate);
+		}
+	}
+
+	/** Rank physical work at this entry and demand; a row count is not the price of a correlated residual scan. */
+	private static Candidate selectCandidate(SlotPlan plan, List<Candidate> candidates, RowState row, int capacity) {
+		if (candidates.isEmpty()) {
+			return null;
+		}
+		List<LmdbNativeCandidate<Candidate>> choices = new ArrayList<>(candidates.size() + 1);
+		choices.add(LmdbNativeCandidate.of(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP,
+				batchFallbackQuote(plan, row, capacity), () -> null));
+		for (Candidate candidate : candidates) {
+			choices.add(LmdbNativeCandidate.of(LmdbNativeAttemptMetrics.PATH_BATCH + "(hash)",
+					costQuote(plan, candidate.probe, candidate.build, row, capacity), () -> candidate));
+		}
+		int winner = LmdbNativeSelector.rank(choices, LmdbNativeStaticPrior.DEFAULT, row.remainingDemand().rows(), 1)
+				.winner();
+		return winner <= 0 ? null : candidates.get(winner - 1);
+	}
+
+	/** The ordinary cursor retry, including the output batch it fills before returning to its caller. */
+	static LmdbNativeCostQuote batchFallbackQuote(SlotPlan plan, RowState row, int capacity) {
+		long mask = row.boundMask();
+		double outputRows = outputRows(plan, row);
+		var bounds = LmdbNativeCostVectors.rowBounds(plan, row, mask);
+		var work = LmdbNativePlanExecutionProfile.profile(plan, row, mask,
+				LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL)
+				.plus(LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.BATCH_ROW,
+						LmdbNativeCostVectors.expectedRows(outputRows, bounds, row), bounds));
+		if (outputRows > 0D && Double.isFinite(outputRows) && capacity > 0) {
+			return new LmdbNativeCostQuote(LmdbNativeCostVector.zero(), LmdbNativeCostVector.zero(), outputRows,
+					false, false, new LmdbNativeCostQuote.ChunkedWork(work, outputRows, capacity));
+		}
+		var quote = LmdbNativeCostQuote.streaming(work, Double.NaN);
+		return bounds.high() == 0D ? quote.withOutputRows(0D).withProvenEmptyOutput() : quote;
+	}
+
+	private static double outputRows(SlotPlan plan, RowState row) {
+		return plan instanceof MultiJoinPlan join && join.children.length == 2
+				&& join.children[0] instanceof PatternPlan left && join.children[1] instanceof PatternPlan right
+						? LmdbNativeJoinCardinality.expectedRows(left, right, row, row.boundMask())
+						: LmdbNativeCostVectors.rows(plan, row, row.boundMask());
 	}
 
 	/** The immutable byte limit can disprove admission; current pressure stays a bind-time decision. */
@@ -313,10 +363,7 @@ final class LmdbNativeHashJoin {
 				buildBounds, row);
 		double probeRows = LmdbNativeCostVectors.expectedRows(LmdbNativeCostVectors.rows(probe, row, mask),
 				probeBounds, row);
-		double outputRows = plan instanceof MultiJoinPlan join
-				&& join.children[0] instanceof PatternPlan left && join.children[1] instanceof PatternPlan right
-						? LmdbNativeJoinCardinality.expectedRows(left, right, row, mask)
-						: LmdbNativeCostVectors.rows(plan, row, mask);
+		double outputRows = outputRows(plan, row);
 		double expectedMatches = LmdbNativeCostVectors.expectedRows(outputRows, matches, row);
 		var batchRow = LmdbNativeCostVector.Feature.BATCH_ROW;
 		int rowCap = Math.max(1, Integer.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS));
@@ -406,11 +453,7 @@ final class LmdbNativeHashJoin {
 		return result.build();
 	}
 
-	private static Candidate tryPlan(MultiJoinPlan plan, RowState row) {
-		return tryPlan(plan, row, true);
-	}
-
-	private static Candidate tryPlan(MultiJoinPlan plan, RowState row, boolean directOpen) {
+	private static Candidate candidate(MultiJoinPlan plan, RowState row) {
 		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"))) {
 			return reject(row, "disabled");
 		}
@@ -453,17 +496,12 @@ final class LmdbNativeHashJoin {
 			probe = left;
 			probeRows = leftRows;
 		}
-		// Explicit floors remain policy. The default floor is only a legacy direct-open heuristic; a priced
-		// proposal can be profitable below it when each nested-loop probe has to perform a residual scan.
-		long minimumRows = Long.getLong(MIN_ROWS_PROPERTY, directOpen ? DEFAULT_MIN_ROWS : 0L);
+		// An explicitly configured minimum is policy; ordinary small joins receive a physical quote.
+		long minimumRows = Long.getLong(MIN_ROWS_PROPERTY, 0L);
 		if (probeRows < minimumRows) {
 			return reject(row, "below-min-rows");
 		}
-		double indexNestedLoopCost = leftRows * RuntimeBuildAdmission.SEEK_WORK_UNITS;
 		double hashCost = Math.min(Double.MAX_VALUE, leftRows + rightRows);
-		if (!Double.isFinite(hashCost) || directOpen && !(hashCost < indexNestedLoopCost)) {
-			return reject(row, "higher-cost");
-		}
 		return new Candidate(probe, build, slotsOf(keyMask),
 				Integer.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS), hashCost,
 				Math.min(leftRows, rightRows));

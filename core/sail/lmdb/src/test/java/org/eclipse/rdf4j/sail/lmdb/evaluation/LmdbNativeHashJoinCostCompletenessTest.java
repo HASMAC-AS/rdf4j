@@ -76,6 +76,28 @@ class LmdbNativeHashJoinCostCompletenessTest {
 	}
 
 	@Test
+	void directHashAdmissionPricesResidualReadsInsteadOfOnlyOuterSeeks() throws Exception {
+		System.setProperty(LmdbNativeHashJoin.MIN_ROWS_PROPERTY, "0");
+		Fixture fixture = fixture(4D, 50D, false);
+		try (BatchCursor cursor = LmdbNativeHashJoin.tryOpen(fixture.join, fixture.row, 8)) {
+			assertThat(cursor).as("four outer rows each force a full residual scan").isNotNull();
+		}
+		assertThat(fixture.source.opened).isEmpty();
+	}
+
+	@Test
+	void bushyHashAdmissionPricesTheSubplanSweepAndActualCorrelatedRetry() throws Exception {
+		System.setProperty(LmdbNativeHashJoin.MIN_ROWS_PROPERTY, "0");
+		Fixture fixture = fixture(4D, 50D, false);
+		SlotPlan build = new FilterPlan(fixture.right, ignored -> true, fixture.right.producedMask());
+		JoinPlan join = new JoinPlan(fixture.left, build);
+		try (BatchCursor cursor = LmdbNativeHashJoin.tryOpenBushy(join, fixture.row, 8)) {
+			assertThat(cursor).as("one subplan sweep replaces four full residual scans").isNotNull();
+		}
+		assertThat(fixture.source.opened).isEmpty();
+	}
+
+	@Test
 	void anExpectedRowCapRefusalPricesItsPartialBuildAndCompleteRetry() {
 		System.setProperty(LmdbNativeHashJoin.MAX_BUILD_ROWS_PROPERTY, "3");
 		Fixture fixture = fixture(20_000D, 5_000D, false);
