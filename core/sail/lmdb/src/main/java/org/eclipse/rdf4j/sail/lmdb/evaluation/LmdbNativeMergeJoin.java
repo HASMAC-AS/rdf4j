@@ -16,7 +16,9 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -67,13 +69,30 @@ final class LmdbNativeMergeJoin {
 	}
 
 	static LmdbNativeStrategyProposal<BatchCursor> propose(MultiJoinPlan plan, RowState row, int capacity) {
-		Candidate candidate = tryPlan(plan, row);
-		if (candidate == null) {
-			return null;
+		return LmdbNativeJoinProposals.best(proposals(plan, row, capacity), row);
+	}
+
+	/** Every usable key order and both bounded-run orientations compete in the common selector. */
+	static List<LmdbNativeStrategyProposal<BatchCursor>> proposals(MultiJoinPlan plan, RowState row, int capacity) {
+		Admission admission = admit(plan, row, true, true);
+		if (admission == null) {
+			return List.of();
 		}
-		return new LmdbNativeStrategyProposal<>(() -> candidate.open(plan, row), candidate.estCost,
-				LmdbNativeAttemptMetrics.PATH_BATCH)
-						.withCostQuote(costQuote(plan, candidate, row, capacity));
+		List<Candidate> alternatives = candidates(admission, row);
+		if (alternatives.isEmpty()) {
+			reject(row, "key-order-unavailable");
+			return List.of();
+		}
+		double outputRows = LmdbNativeJoinCardinality.expectedRows(admission.left, admission.right, row,
+				row.boundMask());
+		List<LmdbNativeStrategyProposal<BatchCursor>> proposals = new ArrayList<>(alternatives.size());
+		for (Candidate candidate : alternatives) {
+			LmdbNativeCostQuote quote = costQuote(plan, candidate, row, capacity, outputRows);
+			proposals.add(new LmdbNativeStrategyProposal<>(() -> candidate.open(plan, row), work(quote.total()),
+					work(quote.startup()), outputRows, candidate.tag(), () -> {
+					}).withCostQuote(quote));
+		}
+		return proposals;
 	}
 
 	/** The ordered row wrapper runs this same producer, under its pinned key sequence and batch demand. */
@@ -82,14 +101,17 @@ final class LmdbNativeMergeJoin {
 		if (row == null || boundMask != row.boundMask()) {
 			return null;
 		}
-		Candidate candidate = tryPlanOrdered(plan.join, row, plan.keySeqSlots, false);
+		Candidate candidate = tryPlanOrdered(plan.join, row, plan.keySeqSlots, plan.reversed, false);
 		return candidate == null ? null
 				: costQuote(plan.join, candidate, row, NativeBatch.rowsForDemand(row.remainingDemand()));
 	}
 
 	/** Legacy work-row view of the same physical operations, retaining all uncertainty of the feature quote. */
 	static LmdbNativeWork work(LmdbNativeCostQuote quote) {
-		LmdbNativeCostVector vector = quote.total();
+		return work(quote.total());
+	}
+
+	private static LmdbNativeWork work(LmdbNativeCostVector vector) {
 		double low = 0D;
 		double high = 0D;
 		for (Feature feature : Feature.values()) {
@@ -101,13 +123,17 @@ final class LmdbNativeMergeJoin {
 	}
 
 	private static LmdbNativeCostQuote costQuote(MultiJoinPlan plan, Candidate candidate, RowState row, int capacity) {
+		return costQuote(plan, candidate, row, capacity, LmdbNativeJoinCardinality.expectedRows(
+				(PatternPlan) plan.children[0], (PatternPlan) plan.children[1], row, row.boundMask()));
+	}
+
+	private static LmdbNativeCostQuote costQuote(MultiJoinPlan plan, Candidate candidate, RowState row, int capacity,
+			double outputRows) {
 		long mask = row.boundMask();
 		PatternPlan left = candidate.left.plan;
 		PatternPlan right = candidate.right.plan;
 		double leftRows = LmdbNativeCostVectors.rows(left, row, mask);
 		double rightRows = LmdbNativeCostVectors.rows(right, row, mask);
-		double outputRows = LmdbNativeJoinCardinality.expectedRows(
-				(PatternPlan) plan.children[0], (PatternPlan) plan.children[1], row, mask);
 		LmdbNativeWork.RowBounds leftBounds = LmdbNativeCostVectors.rowBounds(left, row, mask);
 		LmdbNativeWork.RowBounds rightBounds = LmdbNativeCostVectors.rowBounds(right, row, mask);
 		LmdbNativeWork.RowBounds outputBounds = new LmdbNativeWork.RowBounds(0D,
@@ -252,7 +278,28 @@ final class LmdbNativeMergeJoin {
 		if (leftSide == null) {
 			return reject(row, "key-order-unavailable");
 		}
-		return candidate(admission, row, leftSide, rightSide);
+		return candidate(admission, leftSide, rightSide, false);
+	}
+
+	private static List<Candidate> candidates(Admission admission, RowState row) {
+		List<Candidate> candidates = new ArrayList<>(2 * Long.bitCount(admission.keyMask));
+		long remaining = admission.keyMask;
+		while (remaining != 0L) {
+			int leader = Long.numberOfTrailingZeros(remaining);
+			remaining &= remaining - 1;
+			int[] sequence = candidateKeySequence(admission.left, row, admission.keyMask, leader);
+			if (sequence == null) {
+				continue;
+			}
+			Side left = orderedSide(admission.left, row, admission.keyMask, sequence);
+			Side right = left == null ? null : orderedSide(admission.right, row, admission.keyMask, sequence);
+			if (left != null && right != null) {
+				candidates.add(candidate(admission, left, right, false));
+				// A proposal owns mutable cursor state even when both orientations use the same immutable patterns.
+				candidates.add(candidate(admission, right.copy(), left.copy(), true));
+			}
+		}
+		return candidates;
 	}
 
 	/**
@@ -261,6 +308,10 @@ final class LmdbNativeMergeJoin {
 	 * probed under several order signatures.
 	 */
 	private static Admission admit(MultiJoinPlan plan, RowState row, boolean record) {
+		return admit(plan, row, record, false);
+	}
+
+	private static Admission admit(MultiJoinPlan plan, RowState row, boolean record, boolean priced) {
 		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"))) {
 			return rejectAdmission(row, "disabled", record);
 		}
@@ -299,7 +350,8 @@ final class LmdbNativeMergeJoin {
 			// fixed multi-context scans concatenate or merge per-context ranges: context-major, not key-major
 			return rejectAdmission(row, "multi-context", record);
 		}
-		long minimumRows = Long.getLong(MIN_ROWS_PROPERTY, DEFAULT_MIN_ROWS);
+		// Keep an explicit user threshold, but let the price compare small joins when no threshold was requested.
+		long minimumRows = Long.getLong(MIN_ROWS_PROPERTY, priced ? 0L : DEFAULT_MIN_ROWS);
 		if (left.staticEstimate < minimumRows || right.staticEstimate < minimumRows) {
 			return rejectAdmission(row, "below-min-rows", record);
 		}
@@ -318,12 +370,9 @@ final class LmdbNativeMergeJoin {
 		return null;
 	}
 
-	private static Candidate candidate(Admission admission, RowState row, Side leftSide, Side rightSide) {
-		double estCost = LmdbNativeWork.batchCost(
-				admission.left.estimateForBoundMask(row.boundMask(), row.source),
-				admission.right.estimateForBoundMask(row.boundMask(), row.source));
+	private static Candidate candidate(Admission admission, Side leftSide, Side rightSide, boolean reversed) {
 		return new Candidate(admission.keyMask, leftSide.keySeqSlots, leftSide, rightSide,
-				Integer.getInteger(MAX_RUN_ROWS_PROPERTY, DEFAULT_MAX_RUN_ROWS), estCost);
+				Integer.getInteger(MAX_RUN_ROWS_PROPERTY, DEFAULT_MAX_RUN_ROWS), reversed);
 	}
 
 	/**
@@ -334,40 +383,46 @@ final class LmdbNativeMergeJoin {
 	 * on this join or no workable sequence covers any leading requested slot.
 	 */
 	static NativeOrderedPlan orderedProposal(MultiJoinPlan plan, int[] requested, RowState row) {
-		Admission admission = admit(plan, row, false);
+		Admission admission = admit(plan, row, false, true);
 		if (admission == null) {
 			return null;
 		}
-		Side bestLeft = null;
-		NativeSlotOrder bestOrder = null;
+		List<Candidate> alternatives = new ArrayList<>();
+		List<LmdbNativeCandidate<Candidate>> prices = new ArrayList<>();
 		int bestPrefix = 0;
-		long remaining = admission.keyMask;
-		while (remaining != 0L) {
-			int leader = Long.numberOfTrailingZeros(remaining);
-			remaining &= remaining - 1;
-			int[] keySeqSlots = candidateKeySequence(admission.left, row, admission.keyMask, leader);
-			if (keySeqSlots == null) {
-				continue;
-			}
-			Side candidateLeft = orderedSide(admission.left, row, admission.keyMask, keySeqSlots);
-			if (candidateLeft == null || orderedSide(admission.right, row, admission.keyMask, keySeqSlots) == null) {
-				continue;
-			}
-			NativeSlotOrder order = keyTupleOrder(keySeqSlots, row.boundMask());
+		double outputRows = LmdbNativeJoinCardinality.expectedRows(admission.left, admission.right, row,
+				row.boundMask());
+		int capacity = NativeBatch.rowsForDemand(row.remainingDemand());
+		for (Candidate candidate : candidates(admission, row)) {
+			NativeSlotOrder order = keyTupleOrder(candidate.keySeqSlots, row.boundMask());
 			int prefix = order.exactPrefixLength(requested, plan.producedMask());
+			if (prefix == 0 || prefix < bestPrefix) {
+				continue;
+			}
 			if (prefix > bestPrefix) {
 				bestPrefix = prefix;
-				bestLeft = candidateLeft;
-				bestOrder = order;
+				alternatives.clear();
+				prices.clear();
 			}
+			alternatives.add(candidate);
+			prices.add(LmdbNativeCandidate.of(candidate.tag(),
+					costQuote(plan, candidate, row, capacity, outputRows), () -> candidate));
 		}
-		if (bestLeft == null) {
+		if (alternatives.isEmpty()) {
 			return null;
 		}
+		int selected = LmdbNativeSelector.rank(prices, LmdbNativeStaticPrior.DEFAULT, row.remainingDemand().rows(), 1)
+				.winner();
+		if (selected < 0) {
+			return null;
+		}
+		Candidate best = alternatives.get(selected);
 		// the fallback chain leads with the same key fields: a nested loop preserves its outer scan's order, so
 		// both executions honor the promised (weaker) key-tuple order
-		MultiJoinPlan fallback = new MultiJoinPlan(new SlotPlan[] { bestLeft.plan, admission.right }, plan.filters);
-		return new NativeOrderedPlan(new MergeOrderedJoinPlan(plan, fallback, bestLeft.keySeqSlots), bestOrder);
+		MultiJoinPlan fallback = new MultiJoinPlan(new SlotPlan[] { best.left.plan,
+				best.reversed ? admission.left : admission.right }, plan.filters);
+		return new NativeOrderedPlan(new MergeOrderedJoinPlan(plan, fallback, best.keySeqSlots, best.reversed),
+				keyTupleOrder(best.keySeqSlots, row.boundMask()));
 	}
 
 	/**
@@ -376,31 +431,38 @@ final class LmdbNativeMergeJoin {
 	 * chain).
 	 */
 	static BatchCursor tryOpenOrdered(MultiJoinPlan plan, RowState row, int[] pinnedKeySeqSlots) {
-		Candidate candidate = tryPlanOrdered(plan, row, pinnedKeySeqSlots, true);
+		return tryOpenOrdered(plan, row, pinnedKeySeqSlots, false);
+	}
+
+	static BatchCursor tryOpenOrdered(MultiJoinPlan plan, RowState row, int[] pinnedKeySeqSlots, boolean reversed) {
+		Candidate candidate = tryPlanOrdered(plan, row, pinnedKeySeqSlots, reversed, true);
 		return candidate == null ? null : candidate.open(plan, row);
 	}
 
-	private static Candidate tryPlanOrdered(MultiJoinPlan plan, RowState row, int[] pinnedKeySeqSlots, boolean record) {
-		Admission admission = admit(plan, row, record);
+	private static Candidate tryPlanOrdered(MultiJoinPlan plan, RowState row, int[] pinnedKeySeqSlots, boolean reversed,
+			boolean record) {
+		Admission admission = admit(plan, row, record, true);
 		if (admission == null) {
 			return null;
 		}
-		int[] keySeqSlots = candidateKeySequence(admission.left, row, admission.keyMask, pinnedKeySeqSlots[0]);
+		PatternPlan left = reversed ? admission.right : admission.left;
+		PatternPlan right = reversed ? admission.left : admission.right;
+		int[] keySeqSlots = candidateKeySequence(left, row, admission.keyMask, pinnedKeySeqSlots[0]);
 		if (keySeqSlots == null || !Arrays.equals(keySeqSlots, pinnedKeySeqSlots)) {
 			if (record) {
 				reject(row, "ordered-sequence-drift");
 			}
 			return null;
 		}
-		Side leftSide = orderedSide(admission.left, row, admission.keyMask, keySeqSlots);
-		Side rightSide = leftSide == null ? null : orderedSide(admission.right, row, admission.keyMask, keySeqSlots);
+		Side leftSide = orderedSide(left, row, admission.keyMask, keySeqSlots);
+		Side rightSide = leftSide == null ? null : orderedSide(right, row, admission.keyMask, keySeqSlots);
 		if (leftSide == null || rightSide == null) {
 			if (record) {
 				reject(row, "ordered-sequence-drift");
 			}
 			return null;
 		}
-		return candidate(admission, row, leftSide, rightSide);
+		return candidate(admission, leftSide, rightSide, reversed);
 	}
 
 	private static NativeSlotOrder keyTupleOrder(int[] keySeqSlots, long boundMask) {
@@ -508,15 +570,20 @@ final class LmdbNativeMergeJoin {
 		final Side left;
 		final Side right;
 		final int maxRunRows;
-		final double estCost;
+		final boolean reversed;
 
-		Candidate(long keyMask, int[] keySeqSlots, Side left, Side right, int maxRunRows, double estCost) {
+		Candidate(long keyMask, int[] keySeqSlots, Side left, Side right, int maxRunRows, boolean reversed) {
 			this.keyMask = keyMask;
 			this.keySeqSlots = keySeqSlots;
 			this.left = left;
 			this.right = right;
 			this.maxRunRows = maxRunRows;
-			this.estCost = estCost;
+			this.reversed = reversed;
+		}
+
+		String tag() {
+			return LmdbNativeAttemptMetrics.PATH_BATCH + "(merge,left=" + (reversed ? 1 : 0)
+					+ ",key=" + keySeqSlots[0] + ")";
 		}
 
 		BatchCursor open(MultiJoinPlan plan, RowState row) {
@@ -545,6 +612,10 @@ final class LmdbNativeMergeJoin {
 
 		long keyAt(int keyIndex) {
 			return pending[keyQuadPos[keyIndex]];
+		}
+
+		Side copy() {
+			return new Side(plan, keySeqSlots, keyQuadPos, seekTemplate);
 		}
 	}
 }
@@ -1045,16 +1116,22 @@ final class MergeOrderedJoinPlan implements SlotPlan {
 	final MultiJoinPlan join;
 	final MultiJoinPlan orderedFallback;
 	final int[] keySeqSlots;
+	final boolean reversed;
 
 	MergeOrderedJoinPlan(MultiJoinPlan join, MultiJoinPlan orderedFallback, int[] keySeqSlots) {
+		this(join, orderedFallback, keySeqSlots, false);
+	}
+
+	MergeOrderedJoinPlan(MultiJoinPlan join, MultiJoinPlan orderedFallback, int[] keySeqSlots, boolean reversed) {
 		this.join = join;
 		this.orderedFallback = orderedFallback;
 		this.keySeqSlots = keySeqSlots;
+		this.reversed = reversed;
 	}
 
 	@Override
 	public RowCursor open(RowState row) throws IOException {
-		BatchCursor merge = LmdbNativeMergeJoin.tryOpenOrdered(join, row, keySeqSlots);
+		BatchCursor merge = LmdbNativeMergeJoin.tryOpenOrdered(join, row, keySeqSlots, reversed);
 		if (merge == null) {
 			return orderedFallback.open(row);
 		}
