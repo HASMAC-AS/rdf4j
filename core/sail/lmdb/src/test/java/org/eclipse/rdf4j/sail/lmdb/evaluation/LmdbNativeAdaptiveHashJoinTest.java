@@ -12,10 +12,14 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalDouble;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -71,6 +75,24 @@ class LmdbNativeAdaptiveHashJoinTest {
 					.isEqualTo(3D);
 		}
 		assertThat(fixture.source.openedPredicates).isEmpty();
+	}
+
+	@Test
+	void aSerialKernelDoesNotPayForConfiguredParallelBuildReplays() {
+		Fixture fixture = fixture(5_000D, 10_000D);
+		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
+		when(source.meanFanOut(LEFT_PREDICATE, true)).thenReturn(OptionalDouble.of(1D));
+		when(source.meanFanOut(RIGHT_PREDICATE, true)).thenReturn(OptionalDouble.of(1D));
+		RowState row = new RowState(source, fixture.row.layout, EmptyBindingSet.getInstance());
+		assertThat(LmdbNativeAggregateCompiler.initializeRow(row, EmptyBindingSet.getInstance(), source, row.layout))
+				.isTrue();
+		try (var parallel = mockStatic(LmdbNativeParallelKernelRows.class)) {
+			parallel.when(LmdbNativeParallelKernelRows::expectedBuildReplays).thenReturn(64D);
+			assertThat(LmdbNativeHashJoin.tryPlanKernel(fixture.plan, fixture.left, fixture.right, row))
+					.isNotNull();
+		} finally {
+			row.memoryScope.close();
+		}
 	}
 
 	@Test

@@ -370,16 +370,13 @@ final class LmdbNativeHashJoin {
 	 * {@code HashBuild}/{@code HashProbe} pair itself. Declines are quiet: the probe chain still lowers, so the
 	 * interpreted decline census must not double-count.
 	 * <p>
-	 * Admission compares against the derived-order probe chain whenever that chain is priceable from measured
-	 * statistics ({@link PatternPlan#hasDirectEstimateForBoundMask}): the hash plan is charged its probe-side
-	 * enumeration, one lookup per probe row, and the build drain multiplied by the parallel rung's expected per-unit
-	 * build replays (the parallel row engine creates one kernel instance per work unit and each instance re-drains the
-	 * build preamble — see {@link LmdbNativeParallelKernelRows#expectedBuildReplays()}). Strict interval domination
-	 * decides; overlap keeps the probe chain, mirroring the join-order tie-break doctrine. A chain link whose every
-	 * physical field is already bound (a membership probe on a fully-keyed lookup, such as the second pattern of
-	 * {@code ?a :p ?b . ?b :p ?a}) has no sampled fan-out, so it is priced as one seek per incoming row — the same cost
-	 * the former {@code leftRows * SEEK_WORK_UNITS} gate charged it. Any other unpriceable link declines hash
-	 * admission: structural pseudo-cardinalities would grossly overprice cheap bound probes.
+	 * Admission compares the expected work of the serial hash implementation against the derived-order probe
+	 * chain when measured statistics can price it. This shared choice is also used by the parallel proposal,
+	 * whose own quote charges the private build per partition. Charging all configured parallel workers here
+	 * would exclude a useful serial kernel even when the selector cannot or will not use those workers.
+	 * This is an expected-work gate, not interval dominance; the candidate quotes retain the proven bounds.
+	 * Fully bound membership probes use their actual access profile, and other unpriceable links decline
+	 * hash admission rather than inventing an expensive structural pseudo-cardinality.
 	 */
 	static KernelHashPlan tryPlanKernel(MultiJoinPlan multiJoin, PatternPlan left, PatternPlan right, RowState row) {
 		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"))) {
@@ -420,8 +417,7 @@ final class LmdbNativeHashJoin {
 		double chainExpected = directChainExpectedWork(multiJoin, row, boundMask);
 		double buildExpected = LmdbNativeWork.expectedWork(build, row, boundMask);
 		double probeExpected = LmdbNativeWork.expectedWork(probe, row, boundMask);
-		double hashExpected = buildExpected * LmdbNativeParallelKernelRows.expectedBuildReplays()
-				+ probeExpected + probeRows;
+		double hashExpected = buildExpected + Math.min(leftRows, rightRows) + probeExpected + probeRows;
 		if (!Double.isFinite(chainExpected) || !Double.isFinite(hashExpected) || !(hashExpected < chainExpected)) {
 			return null;
 		}
