@@ -151,6 +151,32 @@ class LmdbNativeCostQuoteEdgeCaseTest {
 				.isEqualTo(LmdbNativeWork.rowsOut(alternative, matching, 1L));
 	}
 
+	@Test
+	void batchHashSamplesAreNotPhysicalBoundsAndRetryRetainsItsWork() {
+		RowState row = LmdbNativeCostVectorsTest.row(100L);
+		PatternPlan sample = pattern(ContextConstraint.UNRESTRICTED);
+		PatternPlan build = new PatternPlan(sample.s, sample.p, sample.o, sample.c, sample.contexts,
+				sample.namedContextScope, sample.statementOrder, sample.indexName, sample.range,
+				3D, sample.accessProfile);
+		PatternPlan probe = new PatternPlan(sample.s, Term.constant(20L), sample.o, sample.c, sample.contexts,
+				sample.namedContextScope, sample.statementOrder, sample.indexName, sample.range,
+				7D, sample.accessProfile);
+		MultiJoinPlan join = new MultiJoinPlan(new SlotPlan[] { probe, build }, new MaskedFilter[0]);
+		LmdbNativeCostQuote quote = LmdbNativeHashJoin.costQuote(join, probe, build, row, 32);
+		assertThat(quote.startup().low(Feature.HASH_BUILD_ROW)).isZero();
+		assertThat(quote.startup().expected(Feature.HASH_BUILD_ROW)).isEqualTo(3D);
+		assertThat(quote.startup().high(Feature.HASH_BUILD_ROW)).isGreaterThanOrEqualTo(100D);
+		assertThat(quote.total().low(Feature.HASH_PROBE)).isZero();
+		assertThat(quote.total().expected(Feature.HASH_PROBE)).isEqualTo(7D);
+		assertThat(quote.total().high(Feature.HASH_PROBE)).isGreaterThanOrEqualTo(100D);
+		assertThat(quote.total().high(Feature.BATCH_ROW)).isGreaterThanOrEqualTo(10_000D);
+		var retry = LmdbNativePlanExecutionProfile.profile(join, row, 0L,
+				LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL);
+		assertThat(quote.total().high(Feature.SCANNED_ROW))
+				.isGreaterThanOrEqualTo(quote.startup().high(Feature.SCANNED_ROW) + retry.high(Feature.SCANNED_ROW));
+		assertThat(quote.forSlice(1D).expected(Feature.HASH_BUILD_ROW)).isEqualTo(3D);
+	}
+
 	private static PatternPlan pattern(ContextConstraint contexts) {
 		int[][] prefixes = new int[StatementOrder.values().length + 1][16];
 		for (int[] row : prefixes) {
