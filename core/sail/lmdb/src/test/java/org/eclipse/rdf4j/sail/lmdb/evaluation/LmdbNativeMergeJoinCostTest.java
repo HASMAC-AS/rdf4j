@@ -138,11 +138,14 @@ class LmdbNativeMergeJoinCostTest {
 	}
 
 	@Test
-	void anOrderedMergeWorkIntervalIncludesBothCursorOpens() {
+	void anOrderedMergeWorkIntervalKeepsTheOptionalSecondSeekInItsCeiling() {
 		Fixture fixture = fixture(3D, 3_000L, new MaskedFilter[0]);
 		NativeOrderedPlan ordered = LmdbNativeMergeJoin.orderedProposal(fixture.plan, new int[] { 0 }, fixture.row);
 		assertThat(ordered).isNotNull();
-		assertThat(ordered.plan.estimateWork(fixture.row, 0L).low()).isGreaterThanOrEqualTo(2D * LmdbNativeWork.SEEK);
+		LmdbNativeWork work = ordered.plan.estimateWork(fixture.row, 0L);
+		// Opening an LMDB cursor does not position it. An empty left stream can end before right.next().
+		assertThat(work.low()).isLessThanOrEqualTo(LmdbNativeWork.SEEK);
+		assertThat(work.high()).isGreaterThanOrEqualTo(2D * LmdbNativeWork.SEEK);
 	}
 
 	private static Fixture fixture(double rowsPerKey, long keys, MaskedFilter[] filters) {

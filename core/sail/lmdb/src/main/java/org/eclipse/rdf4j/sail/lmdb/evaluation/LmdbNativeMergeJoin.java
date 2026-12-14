@@ -140,17 +140,36 @@ final class LmdbNativeMergeJoin {
 				LmdbNativeCostVectors.productBounds(leftBounds, rightBounds).high());
 		LmdbNativeCostVector leftWork = LmdbNativeCostVectors.plan(left, row, mask, Feature.BATCH_ROW);
 		LmdbNativeCostVector rightWork = LmdbNativeCostVectors.plan(right, row, mask, Feature.BATCH_ROW);
-		// Position both cursors before any result. Residual and catch-up seeks remain in the consumed phases.
-		LmdbNativeCostVector leftOpen = LmdbNativeCostVector.point(Feature.INDEX_SEEK,
+		if (outputBounds.high() == 0D) {
+			// Both raw cursors are constructed before ensurePending reads left, then right. A single LMDB
+			// input is lazy; a composite ordered input primes one physical head per source at construction.
+			LmdbNativeCostVector emptyWork = leftBounds.high() == 0D
+					? leftWork.plus(constructorWork(right, rightWork, rightRows))
+					: inputPrefix(leftWork, leftRows, sourceHeads(left), 1D).plus(rightWork);
+			return new LmdbNativeCostQuote(emptyWork, LmdbNativeCostVector.zero(), 0D, false, false)
+					.withInputSpread(LmdbNativeCostVectors.rowSpread(plan, row, mask))
+					.withProvenEmptyOutput();
+		}
+		// A first result expects both inputs to be positioned, but LMDB positions lazily in next(). An empty
+		// first input can avoid the second seek; separate that expectation from the mandatory lower bound.
+		LmdbNativeCostVector leftOpen = LmdbNativeCostVector.bounds(Feature.INDEX_SEEK,
+				Math.min(1D, leftWork.low(Feature.INDEX_SEEK)), leftWork.low(Feature.INDEX_SEEK),
 				leftWork.low(Feature.INDEX_SEEK));
-		LmdbNativeCostVector rightOpen = LmdbNativeCostVector.point(Feature.INDEX_SEEK,
-				rightWork.low(Feature.INDEX_SEEK));
+		LmdbNativeCostVector rightOpen = LmdbNativeCostVector.bounds(Feature.INDEX_SEEK, 0D,
+				rightWork.low(Feature.INDEX_SEEK), rightWork.low(Feature.INDEX_SEEK));
 		LmdbNativeCostVector startup = leftOpen.plus(rightOpen);
 		// Either stream can stop when the other ends, so a complete-open scan floor is not mandatory here.
 		leftWork = LmdbNativeCostVector.consumed(LmdbNativeCostVector.zero(),
 				LmdbNativeCostQuote.remainder(leftWork, leftOpen), 1D);
 		rightWork = LmdbNativeCostVector.consumed(LmdbNativeCostVector.zero(),
 				LmdbNativeCostQuote.remainder(rightWork, rightOpen), 1D);
+		// The consumed phases already account for one current record. A composite ordered cursor retains
+		// additional source heads: move their expected physical reads to startup, keeping total drain work equal.
+		PrefetchedInput leftHeads = prefetchedInput(leftWork, leftRows, sourceHeads(left) - 1D);
+		PrefetchedInput rightHeads = prefetchedInput(rightWork, rightRows, sourceHeads(right) - 1D);
+		startup = startup.plus(leftHeads.startup()).plus(rightHeads.startup());
+		leftWork = leftHeads.remaining();
+		rightWork = rightHeads.remaining();
 
 		double leftRun = LmdbNativeCostVectors.rows(left, row, mask | candidate.keyMask);
 		double rightRun = LmdbNativeCostVectors.rows(right, row, mask | candidate.keyMask);
@@ -192,7 +211,57 @@ final class LmdbNativeMergeJoin {
 					outputRows, false, false);
 		}
 		quote = quote.withInputSpread(LmdbNativeCostVectors.rowSpread(plan, row, mask));
-		return outputBounds.high() == 0D ? quote.withProvenEmptyOutput() : quote;
+		return quote;
+	}
+
+	private static double sourceHeads(PatternPlan pattern) {
+		return pattern.accessProfile == null ? Double.NaN : Math.max(1, pattern.accessProfile.sources());
+	}
+
+	private static LmdbNativeCostVector constructorWork(PatternPlan pattern, LmdbNativeCostVector work, double rows) {
+		double heads = sourceHeads(pattern);
+		return heads == 1D ? LmdbNativeCostVector.zero() : inputPrefix(work, rows, heads, 0D);
+	}
+
+	/** Reads only enough raw records for the first pending row; residual visits retain their complete ceiling. */
+	private static LmdbNativeCostVector inputPrefix(LmdbNativeCostVector work, double rows, double heads,
+			double copiedRows) {
+		double fraction = rows > 0D && Double.isFinite(rows) && Double.isFinite(heads)
+				? Math.min(1D, heads / rows)
+				: 1D;
+		LmdbNativeCostVector.Builder prefix = LmdbNativeCostVector.builder();
+		for (Feature feature : Feature.values()) {
+			double expected = work.expected(feature) * fraction;
+			double high = work.high(feature);
+			if (feature == Feature.BATCH_ROW) {
+				expected = Math.min(copiedRows, work.expected(feature));
+				high = Math.min(copiedRows, high);
+			} else if (feature == Feature.INDEX_SEEK) {
+				double positions = work.low(feature);
+				expected = positions + Math.max(0D, work.expected(feature) - positions) * fraction;
+			}
+			prefix.add(feature, 0D, expected, high);
+		}
+		return prefix.build();
+	}
+
+	private static PrefetchedInput prefetchedInput(LmdbNativeCostVector work, double rows, double extraHeads) {
+		if (!(extraHeads > 0D) || !(rows > 0D) || !Double.isFinite(rows)) {
+			return new PrefetchedInput(LmdbNativeCostVector.zero(), work);
+		}
+		double fraction = Math.min(1D, extraHeads / rows);
+		LmdbNativeCostVector.Builder startup = LmdbNativeCostVector.builder();
+		LmdbNativeCostVector.Builder remaining = LmdbNativeCostVector.builder();
+		for (Feature feature : Feature.values()) {
+			double first = feature == Feature.BATCH_ROW ? 0D : work.expected(feature) * fraction;
+			double high = work.high(feature);
+			startup.add(feature, 0D, first, feature == Feature.BATCH_ROW ? 0D : high);
+			remaining.add(feature, 0D, Math.max(0D, work.expected(feature) - first), high);
+		}
+		return new PrefetchedInput(startup.build(), remaining.build());
+	}
+
+	private record PrefetchedInput(LmdbNativeCostVector startup, LmdbNativeCostVector remaining) {
 	}
 
 	private static int bufferRows(double rows, int limit) {
@@ -314,6 +383,9 @@ final class LmdbNativeMergeJoin {
 	private static Admission admit(MultiJoinPlan plan, RowState row, boolean record, boolean priced) {
 		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"))) {
 			return rejectAdmission(row, "disabled", record);
+		}
+		if (row.encounterOrderRequired) {
+			return rejectAdmission(row, "encounter-order-required", record);
 		}
 		if (plan.children.length != 2) {
 			return rejectAdmission(row, "not-two-patterns", record);
