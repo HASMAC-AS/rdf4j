@@ -105,6 +105,20 @@ class LmdbNativeCostVectorsTest {
 	}
 
 	@Test
+	void anOpaqueOrderedSubqueryOutputLimitDoesNotBoundItsExecutionWork() {
+		var argument = new StatementPattern(new Var("s"), new Var("p"), new Var("o"));
+		Projection projection = new Projection(new Slice(new Order(argument), 0L, 5L));
+		NativeSubqueryPlan lexical = new NativeSubqueryPlan(QueryEvaluationStep.EMPTY, new int[] { 0 },
+				new String[] { "s" }, new int[0], new String[0], new String[0], new String[0], projection, null);
+
+		assertThat(LmdbNativeCostVectors.rowBounds(lexical, null, 0L).high()).isEqualTo(5D);
+		LmdbNativeCostVector work = LmdbNativeCostVectors.unpriced(lexical, null, 0L, Feature.INTERPRETED_ROW);
+		assertThat(work.expected(Feature.SCANNED_ROW)).isEqualTo(5D);
+		assertThat(work.high(Feature.SCANNED_ROW)).isPositive().isInfinite();
+		assertThat(work.high(Feature.INTERPRETED_ROW)).isPositive().isInfinite();
+	}
+
+	@Test
 	void aLexicalOutputCapRoundsOutwardForLargeLimits() {
 		long limit = (1L << 53) + 1L;
 		var argument = new StatementPattern(new Var("s"), new Var("p"), new Var("o"));

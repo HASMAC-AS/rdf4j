@@ -536,10 +536,13 @@ final class LmdbNativeCostVectors {
 		if (!Double.isFinite(rows)) {
 			return sweep(row, rowFeature);
 		}
-		LmdbNativeWork.RowBounds bounds = rowBounds(plan, row, mask);
-		LmdbNativeCostVector scan = boundedRows(Feature.SCANNED_ROW, rows, bounds);
+		// The output population is only a proxy for the opaque producer's internal work.
+		// In particular, LIMIT 1 above a sort or aggregate can still drain its entire input.
+		LmdbNativeCostVector scan = LmdbNativeCostVector.bounds(Feature.SCANNED_ROW, 0D, rows,
+				LmdbNativeCostQuote.UNBOUNDED_COUNT);
 		return rowFeature == null || rowFeature == Feature.SCANNED_ROW ? scan
-				: scan.plus(boundedRows(rowFeature, rows, bounds));
+				: scan.plus(LmdbNativeCostVector.bounds(rowFeature, 0D, rows,
+						LmdbNativeCostQuote.UNBOUNDED_COUNT));
 	}
 
 	/** Left side once, right side once per left row. */
