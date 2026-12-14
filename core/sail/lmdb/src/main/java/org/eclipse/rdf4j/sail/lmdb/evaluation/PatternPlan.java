@@ -572,7 +572,8 @@ final class PatternPlan implements SlotPlan {
 						? c.lookup(row.slots)
 						: UNKNOWN;
 		return context != UNKNOWN
-				&& (namedContextScope && context == NULL_CONTEXT_ID || contexts.isFixed() && !contexts.contains(context));
+				&& (namedContextScope && context == NULL_CONTEXT_ID
+						|| contexts.isFixed() && !contexts.contains(context));
 	}
 
 	/** A hypothetical graph or synthetic binding can reject a probe before touching its physical source. */
@@ -604,17 +605,23 @@ final class PatternPlan implements SlotPlan {
 		if (knownEmptyProbe(row, boundMask)) {
 			return LmdbNativeWork.RowBounds.ZERO;
 		}
-		if (accessProfile == null) {
-			return LmdbNativeWork.RowBounds.UNKNOWN;
-		}
 		int scans = contexts.isFixed() ? contexts.ids.length : 1;
-		double upper = (double) accessProfile.entries() * scans;
+		long predicate = p.isConstant() ? p.constant
+				: row != null && p.hasSlot() && (boundMask & row.boundMask() & (1L << p.slot)) != 0L
+						? p.lookup(row.slots)
+						: UNKNOWN;
+		OptionalLong count = exactPredicateCount(row == null ? null : row.source, predicate);
+		double upper = count.isPresent() ? upperCount(count.getAsLong()) * scans
+				: accessProfile == null ? Double.POSITIVE_INFINITY : upperCount(accessProfile.entries()) * scans;
+		if (upper == 0D) {
+			return LmdbNativeWork.RowBounds.ZERO;
+		}
 		// A free, non-repeating quad pattern emits every row of its pinned source. Other patterns can reject
 		// rows through constants, repeated variables, graph scope, ranges, or occupied input cells.
 		int slots = (s.hasSlot() ? 1 : 0) + (p.hasSlot() ? 1 : 0) + (o.hasSlot() ? 1 : 0)
 				+ (c.hasSlot() ? 1 : 0);
 		boolean allRows = row != null && range == null && !namedContextScope && !contexts.isFixed()
-				&& !s.isConstant() && !p.isConstant() && !o.isConstant() && !c.isConstant()
+				&& !s.isConstant() && (!p.isConstant() || count.isPresent()) && !o.isConstant() && !c.isConstant()
 				&& (producedMask & boundMask) == 0L && Long.bitCount(producedMask) == slots;
 		if (allRows) {
 			for (long remaining = producedMask; remaining != 0L; remaining &= remaining - 1) {
@@ -624,7 +631,37 @@ final class PatternPlan implements SlotPlan {
 				}
 			}
 		}
-		return new LmdbNativeWork.RowBounds(allRows ? upper : 0D, upper);
+		double lower = allRows && count.isPresent() ? lowerCount(count.getAsLong())
+				: allRows && accessProfile != null ? lowerCount(accessProfile.entries()) : 0D;
+		return new LmdbNativeWork.RowBounds(lower, upper);
+	}
+
+	/** Snapshot metadata only: unlike count(), this contract never opens an index cursor. */
+	private OptionalLong exactPredicateCount(NativeLmdbQuerySource source, long predicate) {
+		if (source == null || predicate <= 0L) {
+			return OptionalLong.empty();
+		}
+		OptionalLong count = source.exactPredicateCount(predicate);
+		return count.isPresent() && (count.getAsLong() < 0L
+				|| accessProfile != null && count.getAsLong() > accessProfile.entries())
+						? OptionalLong.empty()
+						: count;
+	}
+
+	private static double upperCount(long count) {
+		double rounded = count;
+		return (long) rounded < count ? Math.nextUp(rounded) : rounded;
+	}
+
+	private static double lowerCount(long count) {
+		double rounded = count;
+		return rounded >= 0x1.0p63 || (long) rounded > count ? Math.nextDown(rounded) : rounded;
+	}
+
+	private boolean wholePredicate(long boundMask) {
+		return p.isConstant() && !s.isConstant() && !o.isConstant() && !c.isConstant()
+				&& (producedMask & boundMask) == 0L && range == null && !namedContextScope
+				&& !contexts.isFixed() && !hasRepeatedSlot();
 	}
 
 	/**
@@ -637,11 +674,18 @@ final class PatternPlan implements SlotPlan {
 	}
 
 	double estimateForBoundMask(long boundMask, NativeLmdbQuerySource source) {
+		OptionalLong exact = p.isConstant() ? exactPredicateCount(source, p.constant) : OptionalLong.empty();
+		if (exact.isPresent() && (exact.getAsLong() == 0L || wholePredicate(boundMask))) {
+			return exact.getAsLong();
+		}
 		if ((producedMask & boundMask) == 0L && Double.isFinite(staticEstimate)) {
-			return Math.max(0D, staticEstimate);
+			return Math.min(exact.isPresent() ? exact.getAsLong() : Double.POSITIVE_INFINITY,
+					Math.max(0D, staticEstimate));
 		}
 		OptionalDouble fanOut = fanOutForBoundMask(boundMask, source);
-		return fanOut.isPresent() ? fanOut.getAsDouble() : capAtStatementCount(structuralEstimate(boundMask), source);
+		double expected = fanOut.isPresent() ? fanOut.getAsDouble()
+				: capAtStatementCount(structuralEstimate(boundMask), source);
+		return exact.isPresent() ? Math.min(expected, exact.getAsLong()) : expected;
 	}
 
 	/**
@@ -683,11 +727,11 @@ final class PatternPlan implements SlotPlan {
 			return Double.NaN;
 		}
 		java.util.OptionalLong keys = source.adjacencyKeyDomainCardinality(p.constant, subjectKnown);
-		OptionalDouble fanOut = source.meanFanOut(p.constant, subjectKnown);
-		if (keys.isEmpty() || fanOut.isEmpty() || keys.getAsLong() <= 0L) {
+		OptionalLong quads = exactPredicateCount(source, p.constant);
+		if (keys.isEmpty() || quads.isEmpty() || keys.getAsLong() <= 0L || keys.getAsLong() > quads.getAsLong()) {
 			return Double.NaN;
 		}
-		return 1D + keys.getAsLong() * Math.max(0D, fanOut.getAsDouble() - 1D);
+		return upperCount(quads.getAsLong() - keys.getAsLong() + 1L);
 	}
 
 	/** A binding can restrict a relation's result, but must not cap the physical work of finding it. */
@@ -719,30 +763,32 @@ final class PatternPlan implements SlotPlan {
 					: OptionalDouble.empty();
 		}
 		if (subjectKnown && objectKnown) {
-			return edgeProbability(source, p.constant);
+			return edgeRows(source, p.constant, contextMultiplicity(termKnown(c, boundMask)));
 		}
 		return subjectKnown == objectKnown ? OptionalDouble.empty()
 				: validFanOut(source.meanFanOut(p.constant, subjectKnown));
 	}
 
 	/**
-	 * Expected rows of a probe with subject, predicate and object all known: the probability that this particular edge
-	 * exists, {@code triples(p) / (distinctSubjects(p) × distinctObjects(p))}, computed as the subject fan-out over the
-	 * distinct object keys. Measured on the triangle query: the old estimate of one row per probe (or 256 with an
-	 * unbound context) inflated the chain by two orders of magnitude.
+	 * Expected quads of a probe with subject, predicate and object all known, computed as the subject fan-out over
+	 * distinct object keys. Several contexts can carry the same edge, so only a fixed graph proves multiplicity <= 1.
 	 */
-	private static OptionalDouble edgeProbability(NativeLmdbQuerySource source, long predicate) {
+	private static OptionalDouble edgeRows(NativeLmdbQuerySource source, long predicate, double contextMultiplicity) {
 		OptionalDouble fanOut = source.meanFanOut(predicate, true);
-		if (fanOut.isEmpty() || !Double.isFinite(fanOut.getAsDouble())) {
+		if (fanOut.isEmpty() || !Double.isFinite(fanOut.getAsDouble()) || fanOut.getAsDouble() < 0D) {
 			return OptionalDouble.empty();
 		}
 		java.util.OptionalLong exactObjects = source.adjacencyKeyDomainCardinality(predicate, false);
 		double objects = exactObjects.isPresent() ? exactObjects.getAsLong()
 				: source.distinctFanOutKeys(predicate, false).orElse(Double.NaN);
 		if (!Double.isFinite(objects) || objects <= 0D) {
-			return OptionalDouble.of(Math.min(1D, fanOut.getAsDouble()));
+			return OptionalDouble.of(Math.min(contextMultiplicity, fanOut.getAsDouble()));
 		}
-		return OptionalDouble.of(Math.min(1D, fanOut.getAsDouble() / objects));
+		return OptionalDouble.of(Math.min(contextMultiplicity, fanOut.getAsDouble() / objects));
+	}
+
+	private double contextMultiplicity(boolean contextKnown) {
+		return contextKnown ? 1D : contexts.isFixed() ? contexts.ids.length : Double.POSITIVE_INFINITY;
 	}
 
 	/** Nodes an unbound end enumerates when nothing narrows it. */
@@ -827,7 +873,7 @@ final class PatternPlan implements SlotPlan {
 		boolean subjectKnown = subject != UNKNOWN;
 		boolean objectKnown = object != UNKNOWN;
 		if (subjectKnown && objectKnown) {
-			return edgeProbability(row.source, predicate);
+			return edgeRows(row.source, predicate, contextMultiplicity(c.lookup(row.slots) != UNKNOWN));
 		}
 		if (subjectKnown == objectKnown) {
 			return OptionalDouble.empty();
