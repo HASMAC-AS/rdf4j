@@ -821,7 +821,8 @@ final class LmdbNativeCostVectors {
 		}
 		LmdbNativeWork.RowBounds outputBounds = new LmdbNativeWork.RowBounds(0D, outputHigh);
 		emitted = expectedRows(emitted, outputBounds, row);
-		return access.plus(payloadCopies).plus(retainedSort)
+		return access.plus(payloadCopies)
+				.plus(retainedSort)
 				.plus(boundedRows(Feature.BATCH_ROW, prefixRows, prefixBounds))
 				.plus(boundedRows(Feature.SORT_N_LOG2_N, sortUnits, new LmdbNativeWork.RowBounds(0D, sortHigh)))
 				.plus(boundedRows(Feature.GENERATED_ROW, emitted, outputBounds));
@@ -903,7 +904,7 @@ final class LmdbNativeCostVectors {
 		}
 		LmdbNativeCostVector retryCeiling = LmdbNativeCostVector.zero();
 		double retryVisits = prefixHigh;
-		long retryMask = facts.depth(prefixLength).maskBefore();
+		long retryMask = prefixLength < order.length ? facts.depth(prefixLength).maskBefore() : boundMask;
 		// Kept in the existing independent-phase field so root consumers preserve these phases unchanged.
 		LmdbNativeCostQuote.ChunkedWork existsOpens = null;
 		for (int b = prefixLength; b < order.length; b++) {
@@ -1046,7 +1047,8 @@ final class LmdbNativeCostVectors {
 		LmdbNativeCostVector emitted = boundedRows(Feature.BATCH_ROW,
 				multiply(depth.prefixRows(), depth.rowsPerKey()), productBounds(visits, childRows));
 		LmdbNativeChunkPipeline.MergePlan merge = pipeline
-				? LmdbNativeChunkPipeline.tryPlanMerge(root, child, depth.maskBefore(), row) : null;
+				? LmdbNativeChunkPipeline.tryPlanMerge(root, child, depth.maskBefore(), row)
+				: null;
 		if (merge != null) {
 			// The aligned walk may be followed by ordinary probes for an overflowed duplicate run.
 			// Retain the probe expectation until an ordered-key density statistic can price its skips.
