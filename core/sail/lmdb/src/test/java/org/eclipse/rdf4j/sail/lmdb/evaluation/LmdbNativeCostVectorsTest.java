@@ -57,7 +57,10 @@ class LmdbNativeCostVectorsTest {
 	static RowState row(long entries) {
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("s", 0), null);
 		layout.freeze(List.of("s"));
-		return new RowState(new CountedSource(entries), layout, EmptyBindingSet.getInstance());
+		RowState row = new RowState(new CountedSource(entries), layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, UNKNOWN);
+		row.recomputeBoundMask();
+		return row;
 	}
 
 	@Test

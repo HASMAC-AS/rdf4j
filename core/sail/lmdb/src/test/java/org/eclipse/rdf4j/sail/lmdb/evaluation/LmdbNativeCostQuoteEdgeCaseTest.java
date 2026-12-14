@@ -95,7 +95,7 @@ class LmdbNativeCostQuoteEdgeCaseTest {
 	@Test
 	void aBoundMultiValuePatternQuotesItsFilteredFallback() {
 		RowState row = LmdbNativeCostVectorsTest.row(100L);
-		row.bind(0, 99L);
+		assertThat(row.bind(0, 99L)).isTrue();
 		PatternPlan fallback = pattern(ContextConstraint.UNRESTRICTED);
 		MultiValuePatternPlan multi = new MultiValuePatternPlan(row.source, 0, new long[] { 11L, 12L },
 				new PatternPlan[] { fallback, fallback }, fallback);
@@ -122,7 +122,7 @@ class LmdbNativeCostQuoteEdgeCaseTest {
 		assertThat(LmdbNativeCostVectors.plan(empty, null, 0L, Feature.BATCH_ROW).isZero()).isTrue();
 
 		RowState row = LmdbNativeCostVectorsTest.row(100L);
-		row.bind(0, 99L);
+		assertThat(row.bind(0, 99L)).isTrue();
 		PatternPlan graph = new PatternPlan(Term.constant(1L), Term.constant(2L), Term.constant(3L),
 				Term.slot(0), new ContextConstraint(new long[] { 41L, 42L }), true, null, "", null,
 				100D, empty.accessProfile);
@@ -139,13 +139,13 @@ class LmdbNativeCostQuoteEdgeCaseTest {
 		MultiValuePatternPlan multi = new MultiValuePatternPlan(row.source, 0, new long[] { 11L, 12L },
 				new PatternPlan[] { alternative, alternative }, null);
 		assertThat(LmdbNativeCostVectors.rowBounds(multi, row, 1L).high()).isEqualTo(200D);
-		row.bind(0, 99L);
+		assertThat(row.bind(0, 99L)).isTrue();
 		assertThat(LmdbNativeWork.rowsOut(multi, row, 1L)).isZero();
 		assertThat(LmdbNativeCostVectors.rowBounds(multi, row, 1L)).isEqualTo(LmdbNativeWork.RowBounds.ZERO);
 		assertThat(LmdbNativeCostVectors.plan(multi, row, 1L, Feature.BATCH_ROW).isZero()).isTrue();
 
 		RowState matching = LmdbNativeCostVectorsTest.row(100L);
-		matching.bind(0, 11L);
+		assertThat(matching.bind(0, 11L)).isTrue();
 		assertThat(LmdbNativeCostVectors.rowBounds(multi, matching, 1L).high()).isEqualTo(100D);
 		assertThat(LmdbNativeWork.rowsOut(multi, matching, 1L))
 				.isEqualTo(LmdbNativeWork.rowsOut(alternative, matching, 1L));
