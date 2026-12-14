@@ -739,7 +739,13 @@ final class LmdbNativeCostVectors {
 
 	static FactorizedRowsProfile factorizedRowsProfile(SlotPlan[] order, int prefixLength, BranchRole[] roles,
 			double depth0Keys, RowState row, long boundMask) {
-		return factorizedRows(order, prefixLength, roles, depth0Keys, row, boundMask, true);
+		return factorizedRows(order, prefixLength, roles, depth0Keys, row, boundMask, true, null);
+	}
+
+	static FactorizedRowsProfile factorizedRowsProfile(LmdbNativeFactorizedRows physical, RowState row) {
+		return factorizedRows(physical.derived.order, physical.flatCount, physical.branchRoles(),
+				physical.keysOnlyRoot == null ? Double.NaN : physical.keysOnlyRoot.distinctKeyEstimate(row),
+				row, row.boundMask(), true, physical);
 	}
 
 	/**
@@ -749,8 +755,22 @@ final class LmdbNativeCostVectors {
 	 */
 	static LmdbNativeCostVector orderedFactorized(SlotPlan[] order, int prefixLength, BranchRole[] roles,
 			double depth0Keys, RowState row, long boundMask, long emitCap, double outputRows) {
-		LmdbNativeCostVector access = factorizedRows(order, prefixLength, roles, depth0Keys, row, boundMask, false)
-				.vector();
+		return orderedFactorized(order, prefixLength, roles, depth0Keys, row, boundMask, emitCap, outputRows, null);
+	}
+
+	static LmdbNativeCostVector orderedFactorized(LmdbNativeFactorizedRows physical, RowState row,
+			long emitCap, double outputRows) {
+		return orderedFactorized(physical.derived.order, physical.flatCount, physical.branchRoles(),
+				physical.keysOnlyRoot == null ? Double.NaN : physical.keysOnlyRoot.distinctKeyEstimate(row),
+				row, row.boundMask(), emitCap, outputRows, physical);
+	}
+
+	private static LmdbNativeCostVector orderedFactorized(SlotPlan[] order, int prefixLength, BranchRole[] roles,
+			double depth0Keys, RowState row, long boundMask, long emitCap, double outputRows,
+			LmdbNativeFactorizedRows physical) {
+		LmdbNativeCostVector access = factorizedRows(order, prefixLength, roles, depth0Keys, row, boundMask, false,
+				physical)
+						.vector();
 		LmdbNativeFanOutFacts facts = LmdbNativeFanOutFacts.forFactorized(order, order.length, prefixLength, row,
 				boundMask, depth0Keys);
 		double prefixRows = facts.priceable() ? facts.prefixRowsAfterPrefix() : Double.NaN;
@@ -783,18 +803,21 @@ final class LmdbNativeCostVectors {
 	}
 
 	private static FactorizedRowsProfile factorizedRows(SlotPlan[] order, int prefixLength, BranchRole[] roles,
-			double depth0Keys, RowState row, long boundMask, boolean emitRows) {
+			double depth0Keys, RowState row, long boundMask, boolean emitRows, LmdbNativeFactorizedRows physical) {
 		if (prefixLength < 0 || prefixLength > order.length || roles.length != order.length - prefixLength) {
 			return new FactorizedRowsProfile(unbounded(), Double.NaN);
 		}
 		LmdbNativeFanOutFacts facts = LmdbNativeFanOutFacts.forFactorized(order, order.length, prefixLength, row,
 				boundMask, depth0Keys);
+		LmdbNativeCostVector filterWork = physical == null ? LmdbNativeCostVector.zero()
+				: factorizedRowFilters(physical, facts, row, emitRows);
 		if (!facts.priceable()) {
 			// an unpriceable child keeps the sweep estimate of the chain form
-			return new FactorizedRowsProfile(factorized(order, prefixLength, row, boundMask, Feature.BATCH_ROW),
+			return new FactorizedRowsProfile(factorized(order, prefixLength, row, boundMask, Feature.BATCH_ROW)
+					.plus(filterWork),
 					Double.NaN);
 		}
-		LmdbNativeCostVector total = LmdbNativeCostVector.zero();
+		LmdbNativeCostVector total = filterWork;
 		LmdbNativeWork.RowBounds prefixBounds = LmdbNativeWork.RowBounds.ONE;
 		for (int i = 0; i < prefixLength; i++) {
 			LmdbNativeFanOutFacts.Depth depth = facts.depth(i);
@@ -815,6 +838,13 @@ final class LmdbNativeCostVectors {
 			total = total.plus(repeated(withAccessHigh(access, childBounds.high(), true, true),
 					depth.prefixRows(), prefixBounds));
 			prefixBounds = productBounds(prefixBounds, childBounds);
+			if (physical != null) {
+				for (int f = 0; f < physical.plan.filters.length; f++) {
+					if (physical.derived.filterDepth[f] == i) {
+						prefixBounds = new LmdbNativeWork.RowBounds(0D, prefixBounds.high());
+					}
+				}
+			}
 		}
 		double prefixHigh = prefixBounds.high();
 		double prefixRows = facts.prefixRowsAfterPrefix();
@@ -827,12 +857,13 @@ final class LmdbNativeCostVectors {
 		}
 		LmdbNativeCostVector retryCeiling = LmdbNativeCostVector.zero();
 		double retryVisits = prefixHigh;
+		long retryMask = facts.depth(prefixLength).maskBefore();
 		// Kept in the existing independent-phase field so root consumers preserve these phases unchanged.
 		LmdbNativeCostQuote.ChunkedWork existsOpens = null;
 		for (int b = prefixLength; b < order.length; b++) {
 			LmdbNativeFanOutFacts.Depth depth = facts.depth(b);
 			BranchRole role = roles[b - prefixLength];
-			double keys = Math.min(prefixRows, depth.distinctKeys());
+			double keys = rowBranchKeys(depth, prefixRows, physical, b - prefixLength, row);
 			double hitting = multiply(keys, depth.hitProbability());
 			double rawOpens = keys;
 			double rowsHigh = rowHigh(order[b], row, depth.maskBefore());
@@ -844,6 +875,18 @@ final class LmdbNativeCostVectors {
 				retryCeiling = retryCeiling.plus(upperScaled(withAccessHigh(probe, rowsHigh, true, true)
 						.plus(perRow(Feature.BRANCH_OPEN, 1D)), retryVisits));
 				retryVisits = LmdbNativeCostVector.upperMultiply(retryVisits, rowsHigh);
+				retryMask |= order[b].producedMask();
+				if (physical != null) {
+					for (int f = 0; f < physical.plan.filters.length; f++) {
+						if (physical.derived.filterDepth[f] == b) {
+							// openSuffix reinstates the ordinary filter placement after every preceding
+							// sibling's fanout, including gates moved onto the preferred flat prefix.
+							retryCeiling = retryCeiling.plus(LmdbNativePlanExecutionProfile.nativeFilter(
+									physical.plan.filters[f].filter, row, retryMask, 0D,
+									new LmdbNativeWork.RowBounds(0D, retryVisits)));
+						}
+					}
+				}
 			}
 			probe = withAccessHigh(probe, rowsHigh, role == BranchRole.ENUM, false);
 			if (emitRows && role == BranchRole.ENUM && order[b] instanceof PatternPlan) {
@@ -869,14 +912,22 @@ final class LmdbNativeCostVectors {
 				} else {
 					total = total.plus(collected);
 				}
-			} else if (emitRows && role == BranchRole.EXISTS) {
+			} else if (role == BranchRole.EXISTS) {
 				// fill(1) bounds matching records, not physical scans. Residual index tests, branch filters,
 				// and null-context rejection can inspect the whole range before the first accepted witness.
+				boolean filtered = physical != null && (physical.branches[b - prefixLength].filters.length > 0
+						|| physical.branches[b - prefixLength].rejectNullContext);
+				double firstFill = filtered && depth.rowsPerKey() > LmdbNativeFactorizedRows.BATCH_ROWS
+						? LmdbNativeFactorizedRows.BATCH_ROWS / depth.rowsPerKey()
+						: 1D;
+				double scanned = filtered ? multiply(probe.expected(Feature.SCANNED_ROW), firstFill)
+						: Math.min(1D, probe.expected(Feature.SCANNED_ROW));
 				total = total.plus(scaled(probe, Feature.INDEX_SEEK, keys, prefixHigh))
 						.plus(LmdbNativeCostVector.bounds(Feature.SCANNED_ROW, 0D,
-								Math.min(1D, probe.expected(Feature.SCANNED_ROW)) * hitting,
-								Math.max(hitting, LmdbNativeCostVector.upperMultiply(probe.high(Feature.SCANNED_ROW),
-										prefixHigh))));
+								multiply(scanned, hitting),
+								Math.max(multiply(scanned, hitting),
+										LmdbNativeCostVector.upperMultiply(probe.high(Feature.SCANNED_ROW),
+												prefixHigh))));
 			} else {
 				total = total.plus(branchAccess(probe, role, keys, hitting, prefixHigh));
 			}
@@ -922,6 +973,75 @@ final class LmdbNativeCostVectors {
 					new LmdbNativeWork.RowBounds(0D, consumerHigh)));
 		}
 		return new FactorizedRowsProfile(total, emitted, existsOpens, consumerHigh);
+	}
+
+	/** A predicate may widen the memo key beyond the child pattern's measured join-key domain. */
+	private static double rowBranchKeys(LmdbNativeFanOutFacts.Depth depth, double prefixRows,
+			LmdbNativeFactorizedRows physical, int branchIndex, RowState row) {
+		if (physical != null) {
+			long knownKeyMask = depth.child().producedMask() | row.boundMask();
+			for (int slot : physical.branches[branchIndex].keySlots) {
+				if ((knownKeyMask & (1L << slot)) == 0L) {
+					return prefixRows;
+				}
+			}
+		}
+		return Double.isFinite(depth.distinctKeys()) ? Math.min(prefixRows, depth.distinctKeys()) : prefixRows;
+	}
+
+	/** Price predicates where the selected cursor evaluates them, including repeated ENUM promotion scans. */
+	private static LmdbNativeCostVector factorizedRowFilters(LmdbNativeFactorizedRows physical,
+			LmdbNativeFanOutFacts facts, RowState row, boolean emitRows) {
+		LmdbNativeCostVector work = LmdbNativeCostVector.zero();
+		LmdbNativeWork.RowBounds prefixBounds = LmdbNativeWork.RowBounds.ONE;
+		double prefixRows = 1D;
+		for (int i = 0; i < physical.flatCount; i++) {
+			LmdbNativeFanOutFacts.Depth depth = facts.depth(i);
+			LmdbNativeWork.RowBounds childBounds = rowBounds(depth.child(), row, depth.maskBefore());
+			prefixBounds = productBounds(prefixBounds, childBounds);
+			prefixRows = multiply(prefixRows, expectedRows(depth.rowsPerKey(), childBounds, row));
+			long available = depth.maskBefore() | depth.child().producedMask();
+			for (int f = 0; f < physical.plan.filters.length; f++) {
+				if (physical.derived.filterDepth[f] == i) {
+					work = work.plus(LmdbNativePlanExecutionProfile.nativeFilter(physical.plan.filters[f].filter,
+							row, available, prefixRows, prefixBounds));
+					prefixBounds = new LmdbNativeWork.RowBounds(0D, prefixBounds.high());
+				}
+			}
+		}
+		long prefixMask = facts.depth(physical.flatCount).maskBefore();
+		for (NativeBooleanFilter gate : physical.prefixOnlyTailFilters) {
+			work = work.plus(LmdbNativePlanExecutionProfile.nativeFilter(gate, row, prefixMask, prefixRows,
+					prefixBounds));
+			prefixBounds = new LmdbNativeWork.RowBounds(0D, prefixBounds.high());
+		}
+		for (int b = 0; b < physical.branches.length; b++) {
+			LmdbNativeFactorizedRows.TailBranch branch = physical.branches[b];
+			if (branch.filters.length == 0) {
+				continue;
+			}
+			LmdbNativeFanOutFacts.Depth depth = facts.depth(physical.flatCount + b);
+			double keys = rowBranchKeys(depth, prefixRows, physical, b, row);
+			double hitting = multiply(keys, depth.hitProbability());
+			double collections = hitting;
+			if (emitRows && branch.role == LmdbNativeFactorizedRows.ROLE_ENUM && branch.pattern != null) {
+				double promotions = Math.min(hitting, Math.max(0D, prefixRows - keys) * depth.hitProbability());
+				collections = Math.min(Double.MAX_VALUE, hitting + promotions);
+			}
+			LmdbNativeWork.RowBounds branchBounds = rowBounds(depth.child(), row, depth.maskBefore());
+			double records = expectedRows(depth.rowsPerKey(), branchBounds, row);
+			if (branch.role == LmdbNativeFactorizedRows.ROLE_EXISTS) {
+				records = Math.min(records, branch.pattern == null ? 1D : LmdbNativeFactorizedRows.BATCH_ROWS);
+			}
+			LmdbNativeWork.RowBounds candidates = productBounds(
+					new LmdbNativeWork.RowBounds(0D, prefixBounds.high()), branchBounds);
+			long available = depth.maskBefore() | depth.child().producedMask();
+			for (NativeBooleanFilter filter : branch.filters) {
+				work = work.plus(LmdbNativePlanExecutionProfile.nativeFilter(filter, row, available,
+						multiply(collections, records), candidates));
+			}
+		}
+		return work;
 	}
 
 	/** Complete-open output bounds, never sampled estimates; unknown remains the unknown-ceiling sentinel. */

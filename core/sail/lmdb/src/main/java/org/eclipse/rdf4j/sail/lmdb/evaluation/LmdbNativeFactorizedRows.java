@@ -763,18 +763,15 @@ final class LmdbNativeFactorizedRows {
 
 	/** COUNT changes logical multiplicity, not the number of RDF BindingSets the row consumer constructs. */
 	LmdbNativeCostVectors.FactorizedRowsProfile physicalProfile(RowState row) {
-		return LmdbNativeCostVectors.factorizedRowsProfile(derived.order, flatCount, branchRoles(),
-				keysOnlyRoot == null ? Double.NaN : keysOnlyRoot.distinctKeyEstimate(row), row, row.boundMask());
+		return LmdbNativeCostVectors.factorizedRowsProfile(this, row);
 	}
 
 	/** The ordered consumer's quote: the access, a packed and sorted prefix row each, the emitted rows expanded. */
 	LmdbNativeCostVector orderedCostVector(RowState row, long emitCap, double outputRows) {
-		return LmdbNativeCostVectors.orderedFactorized(derived.order, flatCount, branchRoles(),
-				keysOnlyRoot == null ? Double.NaN : keysOnlyRoot.distinctKeyEstimate(row), row, row.boundMask(),
-				emitCap, outputRows);
+		return LmdbNativeCostVectors.orderedFactorized(this, row, emitCap, outputRows);
 	}
 
-	private LmdbNativeCostVectors.BranchRole[] branchRoles() {
+	LmdbNativeCostVectors.BranchRole[] branchRoles() {
 		LmdbNativeCostVectors.BranchRole[] roles = new LmdbNativeCostVectors.BranchRole[branches.length];
 		for (int b = 0; b < branches.length; b++) {
 			roles[b] = branches[b].role == ROLE_ENUM ? LmdbNativeCostVectors.BranchRole.ENUM
