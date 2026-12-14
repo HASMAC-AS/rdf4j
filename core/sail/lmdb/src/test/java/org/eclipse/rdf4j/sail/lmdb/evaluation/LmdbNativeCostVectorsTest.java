@@ -119,6 +119,21 @@ class LmdbNativeCostVectorsTest {
 	}
 
 	@Test
+	void aProvenEmptyJoinPrefixDoesNotOpenAnUncorrelatedIsland() {
+		var argument = new StatementPattern(new Var("s"), new Var("p"), new Var("o"));
+		Projection projection = new Projection(new Slice(new Order(argument), 0L, 5L));
+		NativeSubqueryPlan lexical = new NativeSubqueryPlan(QueryEvaluationStep.EMPTY, new int[] { 0 },
+				new String[] { "s" }, new int[0], new String[0], new String[0], new String[0], projection, null);
+
+		SlotPlan join = new JoinPlan(EmptyPlan.INSTANCE, lexical);
+		LmdbNativeCostVector work = LmdbNativePlanExecutionProfile.profile(join, row(1000L), 0L,
+				LmdbNativePlanExecutionProfile.Mode.BATCH);
+		for (Feature feature : Feature.values()) {
+			assertThat(work.high(feature)).as("unreachable feature %s", feature).isZero();
+		}
+	}
+
+	@Test
 	void aLexicalOutputCapRoundsOutwardForLargeLimits() {
 		long limit = (1L << 53) + 1L;
 		var argument = new StatementPattern(new Var("s"), new Var("p"), new Var("o"));

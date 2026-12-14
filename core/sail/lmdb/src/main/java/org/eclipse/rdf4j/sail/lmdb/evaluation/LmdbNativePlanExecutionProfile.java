@@ -379,6 +379,9 @@ final class LmdbNativePlanExecutionProfile {
 	/** A child entered {@code prefixRows} times: per prefix row, unless it is an island the prefix does not reach. */
 	private LmdbNativeCostVector child(SlotPlan plan, long mask, long assuredMask, double prefixRows,
 			LmdbNativeWork.RowBounds prefixBounds) {
+		if (prefixBounds.high() == 0D) {
+			return LmdbNativeCostVector.zero();
+		}
 		if (plan instanceof NativeSubqueryPlan lexical && lexical.independentOfOuterRow()
 				&& lexical.physicalInput() != null) {
 			NativeAggregateCostQuotes.Input input = lexical.physicalInput();
@@ -394,7 +397,10 @@ final class LmdbNativePlanExecutionProfile {
 					? LmdbNativeCostVectors.boundedRows(Feature.DECODED_ROW, replayed,
 							LmdbNativeCostVectors.rowBounds(plan, row, mask))
 					: perRow(Feature.DECODED_ROW, replayed);
-			return island(plan, mask).plus(LmdbNativeCostVectors.repeated(replay, prefixRows, prefixBounds));
+			var firstOpen = new LmdbNativeWork.RowBounds(Math.min(1D, prefixBounds.low()),
+					Math.min(1D, prefixBounds.high()));
+			return LmdbNativeCostVectors.repeated(island(plan, mask), Math.min(1D, prefixRows), firstOpen)
+					.plus(LmdbNativeCostVectors.repeated(replay, prefixRows, prefixBounds));
 		}
 		return LmdbNativeCostVectors.repeated(price(plan, mask, assuredMask), prefixRows, prefixBounds);
 	}
