@@ -74,6 +74,23 @@ final class LmdbNativeKernelHashCostQuote {
 				new LmdbNativeCostQuote.ChunkedWork(emission, outputRows, fillRows).withIndependentPhase(probePhase));
 	}
 
+	/** The ordinary serial kernel producer, with the same output-buffer contract as a hash candidate. */
+	static LmdbNativeCostQuote chainQuote(MultiJoinPlan input, RowState row, Feature rowFeature, double outputRows,
+			int fillRows) {
+		long mask = row.boundMask();
+		LmdbNativeCostVector work = LmdbNativePlanExecutionProfile.kernelVector(input, row, mask, rowFeature);
+		work = withAlternativeBounds(work, scanChain(input, row, rowFeature));
+		var bounds = new LmdbNativeWork.RowBounds(0D, LmdbNativeCostVectors.rowBounds(input, row, mask).high());
+		LmdbNativeCostVector startup = LmdbNativeCostVector.point(Feature.OPEN, 1D);
+		if (!(outputRows > 0D) || !Double.isFinite(outputRows)) {
+			return new LmdbNativeCostQuote(startup,
+					work.plus(LmdbNativeCostVector.bounds(Feature.OUTPUT_MATERIALIZATION, 0D, 0D,
+							LmdbNativeCostQuote.UNBOUNDED_COUNT)), Double.NaN, false, false);
+		}
+		return new LmdbNativeCostQuote(startup, rowOccurrences(Feature.OUTPUT_MATERIALIZATION, outputRows, bounds),
+				outputRows, false, false, new LmdbNativeCostQuote.ChunkedWork(work, outputRows, fillRows));
+	}
+
 	/** A worker creates a fresh private table for each probe-root window, not once on the query thread. */
 	static LmdbNativeCostQuote parallelQuote(SlotPlan input, RowState row, Feature rowFeature, double outputRows,
 			int workers) {

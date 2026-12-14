@@ -98,6 +98,26 @@ class LmdbNativeHashJoinCostCompletenessTest {
 	}
 
 	@Test
+	void kernelHashAdmissionRespectsItsMandatoryBuildUnderASmallLimit() {
+		System.setProperty(LmdbNativeHashJoin.MIN_ROWS_PROPERTY, "0");
+		Fixture fixture = fixture(50_000D, 100_000D, false);
+		int[][] prefixes = new int[StatementOrder.values().length + 1][16];
+		for (int[] prefix : prefixes) {
+			for (int mask = 0; mask < prefix.length; mask++) {
+				prefix[mask] = mask;
+			}
+		}
+		var covered = new NativeLmdbQuerySource.IndexAccessProfile(100_000L, 1, prefixes, false, -1L, -1L, -1L);
+		PatternPlan left = pattern(LEFT, 1, Term.unbound(), 50_000D, covered);
+		PatternPlan right = pattern(RIGHT, 2, Term.unbound(), 100_000D, covered);
+		MultiJoinPlan join = new MultiJoinPlan(new SlotPlan[] { left, right }, new MaskedFilter[0]);
+		fixture.row.demand = NativeRowDemand.FIRST;
+		assertThat(LmdbNativeHashJoin.tryPlanKernel(join, left, right, fixture.row))
+				.as("the cheap indexed prefix should not be replaced by a mandatory 50000-row hash build")
+				.isNull();
+	}
+
+	@Test
 	void anExpectedRowCapRefusalPricesItsPartialBuildAndCompleteRetry() {
 		System.setProperty(LmdbNativeHashJoin.MAX_BUILD_ROWS_PROPERTY, "3");
 		Fixture fixture = fixture(20_000D, 5_000D, false);

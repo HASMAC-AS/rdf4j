@@ -302,8 +302,12 @@ final class LmdbNativeKernelLowering {
 		LmdbNativeHashJoin.KernelHashPlan plan = LmdbNativeHashJoin.tryPlanKernel(multiJoin, first, second, row);
 		// A retained range replaces its FILTER. The private build must be able to open that exact interval while
 		// all its slots are still fresh; the builder repeats the freshness check before committing the hash plan.
-		return plan != null && plan.build.range != null
-				&& !rangeScanCompatible(plan.build, slot -> true) ? null : plan;
+		return plan != null && !hashBuildRangeCompatible(plan.build) ? null : plan;
+	}
+
+	/** A retained range must remain executable for each proposed build orientation. */
+	static boolean hashBuildRangeCompatible(PatternPlan build) {
+		return build.range == null || rangeScanCompatible(build, slot -> true);
 	}
 
 	/** Check that a scan can retain the range planned for the first varying index field. */

@@ -508,115 +508,53 @@ final class LmdbNativeHashJoin {
 	}
 
 	/**
-	 * Kernel-lowering variant of the two-pattern cost gate (three-tier parity plan, M8): no cursor — the kernel
-	 * lowering asks whether a hash join would beat the probe chain and, when yes, builds the
-	 * {@code HashBuild}/{@code HashProbe} pair itself. Declines are quiet: the probe chain still lowers, so the
-	 * interpreted decline census must not double-count.
-	 * <p>
-	 * Admission compares the expected work of the serial hash implementation against the derived-order probe
-	 * chain when measured statistics can price it. This shared choice is also used by the parallel proposal,
-	 * whose own quote charges the private build per partition. Charging all configured parallel workers here
-	 * would exclude a useful serial kernel even when the selector cannot or will not use those workers.
-	 * This is an expected-work gate, not interval dominance; the candidate quotes retain the proven bounds.
-	 * Fully bound membership probes use their actual access profile, and other unpriceable links decline
-	 * hash admission rather than inventing an expensive structural pseudo-cardinality.
+	 * Compare both legal serial kernel builds against the actual generated probe chain. Mandatory build work stays
+	 * in startup under a small consumer demand; source reads, filters, and output buffers use the same physical
+	 * vectors as the published quote. Parallel candidates separately price their replicated private tables.
 	 */
 	static KernelHashPlan tryPlanKernel(MultiJoinPlan multiJoin, PatternPlan left, PatternPlan right, RowState row) {
-		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"))) {
-			return null;
-		}
-		if (row.source == null) {
-			return null;
-		}
-		if (left.hasRuntimeBoundSlot(row) || right.hasRuntimeBoundSlot(row)) {
+		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true")) || row.source == null
+				|| left.hasRuntimeBoundSlot(row) || right.hasRuntimeBoundSlot(row)) {
 			return null;
 		}
 		long keyMask = left.producedMask() & right.producedMask() & ~row.boundMask();
 		int keyWidth = Long.bitCount(keyMask);
-		if (keyWidth == 0 || keyWidth > 4) {
+		if (keyWidth == 0 || keyWidth > 4 || !safeContextKeys(left, right, keyMask)) {
 			return null;
 		}
-		if (!safeContextKeys(left, right, keyMask)) {
-			return null;
-		}
-		double leftRows = left.estimateForBoundMask(row.boundMask(), row.source);
-		double rightRows = right.estimateForBoundMask(row.boundMask(), row.source);
-		PatternPlan build;
-		PatternPlan probe;
-		double probeRows;
-		if (leftRows < rightRows) {
-			build = left;
-			probe = right;
-			probeRows = rightRows;
-		} else {
-			build = right;
-			probe = left;
-			probeRows = leftRows;
-		}
-		if (probeRows < Long.getLong(MIN_ROWS_PROPERTY, DEFAULT_MIN_ROWS)) {
-			return null;
-		}
-		long boundMask = row.boundMask();
-		double chainExpected = directChainExpectedWork(multiJoin, row, boundMask);
-		double buildExpected = LmdbNativeWork.expectedWork(build, row, boundMask);
-		double probeExpected = LmdbNativeWork.expectedWork(probe, row, boundMask);
-		double hashExpected = buildExpected + Math.min(leftRows, rightRows) + probeExpected + probeRows;
-		if (!Double.isFinite(chainExpected) || !Double.isFinite(hashExpected) || !(hashExpected < chainExpected)) {
-			return null;
-		}
-		return new KernelHashPlan(probe, build, slotsOf(keyMask),
-				Integer.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS),
-				Math.min(leftRows, rightRows));
-	}
-
-	/**
-	 * The derived-order probe-chain expected work, or NaN unless every link is priceable from source statistics: a
-	 * finite uncorrelated static estimate, a sampled mean fan-out once earlier links bind one end of a constant
-	 * predicate, or a logically fully-keyed membership probe (every SPO field constant or bound by earlier links).
-	 * Its physical access profile prices a covered seek or a residual walk, not automatically one seek. This is an expected-cost comparison only; it
-	 * does not narrow the conservative work interval. Structural pseudo-cardinality is deliberately excluded, and an
-	 * unpriceable chain declines hash admission instead of falling back to a separate coarse cross-product heuristic.
-	 */
-	private static double directChainExpectedWork(MultiJoinPlan multiJoin, RowState row, long boundMask) {
-		MultiJoinPlan.OrderedPlan derived = multiJoin.derivedPlan(boundMask);
-		long mask = boundMask;
-		double expected = 0D;
-		double rowsIn = 1D;
-		for (SlotPlan child : derived.order) {
-			if (!(child instanceof PatternPlan pattern)) {
-				return Double.NaN;
+		double leftRows = expectedRows(left, row);
+		double rightRows = expectedRows(right, row);
+		int[] keySlots = slotsOf(keyMask);
+		int maxRows = Math.max(1, Integer.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS));
+		double scalarEstimate = Math.min(Double.MAX_VALUE, leftRows + rightRows);
+		Candidate leftBuild = new Candidate(right, left, keySlots, maxRows, scalarEstimate, leftRows);
+		Candidate rightBuild = new Candidate(left, right, keySlots, maxRows, scalarEstimate, rightRows);
+		List<Candidate> directions = buildBytes(leftBuild) <= buildBytes(rightBuild)
+				? List.of(leftBuild, rightBuild) : List.of(rightBuild, leftBuild);
+		double outputRows = LmdbNativeJoinCardinality.expectedRows(left, right, row, row.boundMask());
+		int fillRows = LmdbNativeKernelExecution.rowFillSize(SlotPlan.encounterOrderReplaySafe(multiJoin));
+		var feature = LmdbNativeCostVector.Feature.GENERATED_ROW;
+		List<KernelHashPlan> plans = new ArrayList<>(2);
+		List<LmdbNativeCandidate<KernelHashPlan>> choices = new ArrayList<>(3);
+		choices.add(LmdbNativeCandidate.of("irRows(chain)",
+				LmdbNativeKernelHashCostQuote.chainQuote(multiJoin, row, feature, outputRows, fillRows), () -> null));
+		for (Candidate direction : directions) {
+			if (expectedRows(direction.probe, row) < Long.getLong(MIN_ROWS_PROPERTY, 0L)
+					|| !preflightPossible(direction, true)
+					|| !LmdbNativeKernelLowering.hashBuildRangeCompatible((PatternPlan) direction.build)) {
+				continue;
 			}
-			double linkWork;
-			double linkRows;
-			if (pattern.hasDirectEstimateForBoundMask(mask, row.source)) {
-				linkWork = LmdbNativeWork.expectedWork(pattern, row, mask);
-				linkRows = pattern.workRowsForBoundMask(mask, row.source);
-			} else if (isMembershipProbe(pattern, mask)) {
-				linkWork = membershipExpectedWork(pattern, row, mask);
-				linkRows = 1D;
-			} else {
-				return Double.NaN;
+			KernelHashPlan plan = new KernelHashPlan(direction.probe, (PatternPlan) direction.build, keySlots,
+					maxRows, direction.buildRowsEstimate);
+			var quote = LmdbNativeKernelHashCostQuote.quote(multiJoin, plan, row, feature, outputRows, fillRows);
+			if (quote != null) {
+				plans.add(plan);
+				choices.add(LmdbNativeCandidate.of("irRows(hash)", quote, () -> plan));
 			}
-			if (!Double.isFinite(linkWork) || linkWork < 0D || !Double.isFinite(linkRows) || linkRows < 0D) {
-				return Double.NaN;
-			}
-			expected += rowsIn * linkWork;
-			rowsIn *= linkRows;
-			mask |= child.producedMask();
 		}
-		return Double.isFinite(expected) ? expected : Double.NaN;
-	}
-
-	/**
-	 * Whether every physical field of {@code pattern} is a constant or a slot bound under {@code mask} (its context may
-	 * stay free), so a probe is a positioned lookup on a complete key rather than a prefix scan. Such a link has no
-	 * fan-out statistic — {@link PatternPlan#hasDirectEstimateForBoundMask} needs exactly one free end — yet its cost
-	 * is bounded by the seek itself: it can match at most one quad per context.
-	 */
-	private static boolean isMembershipProbe(PatternPlan pattern, long mask) {
-		return pattern.range == null && termKnown(pattern.s, mask) && termKnown(pattern.p, mask)
-				&& termKnown(pattern.o, mask) && (pattern.c.isConstant() || !pattern.c.hasSlot()
-						|| termKnown(pattern.c, mask));
+		int winner = LmdbNativeSelector.rank(choices, LmdbNativeStaticPrior.DEFAULT, row.remainingDemand().rows(), 1)
+				.winner();
+		return winner <= 0 ? null : plans.get(winner - 1);
 	}
 
 	/**
@@ -636,9 +574,6 @@ final class LmdbNativeHashJoin {
 		return pattern.contexts.isFixed() ? Math.max(1, pattern.contexts.ids.length) : 1;
 	}
 
-	private static boolean termKnown(Term term, long mask) {
-		return term.isConstant() || term.slot >= 0 && (mask & (1L << term.slot)) != 0L;
-	}
 
 	/** The kernel lowering's slice of a hash-favored two-pattern plan (M8). */
 	static final class KernelHashPlan {
