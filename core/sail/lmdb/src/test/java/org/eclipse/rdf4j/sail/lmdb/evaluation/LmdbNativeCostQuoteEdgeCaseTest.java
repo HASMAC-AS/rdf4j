@@ -82,6 +82,16 @@ class LmdbNativeCostQuoteEdgeCaseTest {
 		assertThat(vector.low(Feature.INDEX_SEEK)).isEqualTo(1D);
 	}
 
+	@Test
+	void aHypotheticalContextBindingRetainsTheCostOfEveryGraph() {
+		PatternPlan pattern = pattern(new ContextConstraint(new long[] { 41L, 42L, 43L }));
+		LmdbNativeCostVector vector = LmdbNativeCostVectors.pattern(pattern, LmdbNativeCostVectorsTest.row(100L),
+				1L << 2);
+		assertThat(vector.expected(Feature.INDEX_SEEK)).isEqualTo(1D);
+		assertThat(vector.low(Feature.INDEX_SEEK)).isEqualTo(1D);
+		assertThat(vector.high(Feature.INDEX_SEEK)).isEqualTo(3D);
+	}
+
 	private static PatternPlan pattern(ContextConstraint contexts) {
 		int[][] prefixes = new int[StatementOrder.values().length + 1][16];
 		for (int[] row : prefixes) {

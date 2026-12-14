@@ -411,6 +411,42 @@ final class LmdbNativeCostVectors {
 					: unpriced(pattern, row, boundMask, null);
 		}
 		int physicalMask = pattern.physicalMask(boundMask);
+		LmdbNativeCostVector expected = patternAccess(pattern, facts, physicalMask);
+		if (row == null) {
+			return expected;
+		}
+		// The prefix's produced mask includes nullable slots (OPTIONAL, UNION, VALUES UNDEF).
+		// Price the expected bound lookup but retain the full access envelope when a slot is absent.
+		int varying = physicalMask & ~pattern.physicalMask(boundMask & row.boundMask());
+		if (varying == 0) {
+			return expected;
+		}
+		double[] low = new double[Feature.values().length];
+		double[] high = new double[low.length];
+		for (Feature feature : Feature.values()) {
+			low[feature.ordinal()] = expected.low(feature);
+			high[feature.ordinal()] = expected.high(feature);
+		}
+		for (int subset = (varying - 1) & varying;; subset = (subset - 1) & varying) {
+			LmdbNativeCostVector alternative = patternAccess(pattern, facts, (physicalMask & ~varying) | subset);
+			for (Feature feature : Feature.values()) {
+				int index = feature.ordinal();
+				low[index] = Math.min(low[index], alternative.low(feature));
+				high[index] = Math.max(high[index], alternative.high(feature));
+			}
+			if (subset == 0) {
+				break;
+			}
+		}
+		LmdbNativeCostVector.Builder result = LmdbNativeCostVector.builder();
+		for (Feature feature : Feature.values()) {
+			result.add(feature, low[feature.ordinal()], expected.expected(feature), high[feature.ordinal()]);
+		}
+		return result.build();
+	}
+
+	private static LmdbNativeCostVector patternAccess(PatternPlan pattern, LmdbNativeAccessFacts facts,
+			int physicalMask) {
 		LmdbNativeAccessFacts.Quote quote = facts.quote(physicalMask);
 		// The quote adds CONTEXT for a fixed dataset; only the original binding tells us whether every
 		// graph needs its own seek or one already-bound graph suffices.
