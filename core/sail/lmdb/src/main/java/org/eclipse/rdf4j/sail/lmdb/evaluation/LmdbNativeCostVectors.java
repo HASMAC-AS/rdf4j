@@ -1001,6 +1001,15 @@ final class LmdbNativeCostVectors {
 	/** A predicate may widen the memo key beyond the child pattern's measured join-key domain. */
 	private static double rowBranchKeys(LmdbNativeFanOutFacts.Depth depth, double prefixRows,
 			LmdbNativeFactorizedRows physical, int branchIndex, RowState row, boolean enumerate) {
+		if (enumerate) {
+			int width = physical == null ? Long.bitCount(depth.child().producedMask() & ~depth.maskBefore())
+					: physical.branches[branchIndex].valueSlots.length;
+			if (!enumPromotionFits(depth.rowsPerKey(), width)) {
+				// A promoted value run must coexist with the reusable scratch of the same capacity.
+				// If one key cannot fit both arrays, repeated keys keep collecting transient values.
+				return prefixRows;
+			}
+		}
 		if (enumerate && depth.child() instanceof PatternPlan pattern) {
 			// collectEnum skips both its first-visit marker and promotion for shared adjacency runs.
 			// Every prefix row collects again, while COUNT/EXISTS still retain their scalar result.
@@ -1019,6 +1028,17 @@ final class LmdbNativeCostVectors {
 			}
 		}
 		return Double.isFinite(depth.distinctKeys()) ? Math.min(prefixRows, depth.distinctKeys()) : prefixRows;
+	}
+
+	private static boolean enumPromotionFits(double rows, int width) {
+		if (width == 0) {
+			return true;
+		}
+		// Scratch starts with sixteen rows (at least 64 longs), then doubles. Round the budget down to
+		// a reachable capacity rather than assuming an exactly sized payload; both arrays count against it.
+		int initial = Math.max(4, width) * 16;
+		int capacity = initial * Integer.highestOneBit(LmdbNativeFactorizedRows.MEMO_MAX_VALUES / 2 / initial);
+		return multiply(rows, width) <= capacity;
 	}
 
 	/** Price predicates where the selected cursor evaluates them, including repeated ENUM promotion scans. */
@@ -1161,6 +1181,12 @@ final class LmdbNativeCostVectors {
 
 		double probes(LmdbNativeFanOutFacts.Depth depth, RowState row, int workers) {
 			if (memo == TailMemo.NONE) {
+				return depth.prefixRows();
+			}
+			if (memo == TailMemo.BRANCH_RESULT && role == BranchRole.ENUM
+					&& depth.rowsPerKey() > FactorizedTail.MAX_CACHED_VALUES) {
+				// Branch.result retains only TOO_LARGE after an oversized value run. Count-only results
+				// still fit, and grouped pairs own a separate bounded representation.
 				return depth.prefixRows();
 			}
 			long probeKeyMask = depth.child().producedMask() | row.boundMask();
