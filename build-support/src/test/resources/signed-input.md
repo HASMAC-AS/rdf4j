@@ -1,0 +1,5 @@
+# Signed archive fixture
+
+`signed-input.jar` contains one text resource, `signed.txt`, signed with a self-signed EC certificate generated for these tests. It contains the public certificate and its signature; no private key is included. The fixture proves that compressed entry copying retains Java's JAR signature verification, including rejection of a modified payload with a valid ZIP checksum.
+
+To regenerate the fixture with a JDK, create a JAR containing a manifest and `signed.txt`, generate an ephemeral key with `keytool -genkeypair -alias rdf4j-test -keyalg EC -groupname secp256r1 -dname "CN=RDF4J Build Support Test Fixture" -validity 36500 -keystore fixture-only.p12 -storetype PKCS12`, then sign it using `jarsigner -keystore fixture-only.p12 -sigfile RDF4J signed-input.jar rdf4j-test`. Keep the temporary keystore outside the repository. The certificate's date and signature bytes are immaterial to the tests; Java verifies each entry's digest without trusting or checking the expiry of this fixture's certificate.

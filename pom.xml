@@ -38,6 +38,7 @@
 		</license>
 	</licenses>
 	<modules>
+		<module>build-support</module>
 		<module>assembly-descriptors</module>
 		<module>core</module>
 		<module>tools</module>
@@ -82,6 +83,7 @@
 		<commons-compress.version>1.28.0</commons-compress.version>
 		<xz.version>1.12</xz.version>
 		<jmhVersion>1.37</jmhVersion>
+		<maven-shade-plugin.version>3.6.2</maven-shade-plugin.version>
 		<junit.version>6.1.3</junit.version>
 		<junit-pioneer.version>2.3.0</junit-pioneer.version>
 		<mockito.version>5.24.0</mockito.version>
@@ -345,6 +347,45 @@
 				<japicmp.skip>true</japicmp.skip>
 				<enforcer.skip>true</enforcer.skip>
 			</properties>
+			<build>
+				<pluginManagement>
+					<plugins>
+						<!-- The helper has no Shade execution, so Maven can build it before shaded consumers. -->
+						<plugin>
+							<groupId>org.apache.maven.plugins</groupId>
+							<artifactId>maven-shade-plugin</artifactId>
+							<dependencies>
+								<dependency>
+									<groupId>org.eclipse.rdf4j</groupId>
+									<artifactId>rdf4j-build-support</artifactId>
+									<version>${project.version}</version>
+								</dependency>
+							</dependencies>
+							<configuration>
+								<shaderHint>rdf4j-raw-copy</shaderHint>
+							</configuration>
+						</plugin>
+						<!-- Keep all WARs and distributions while avoiding repeated compression. -->
+						<plugin>
+							<groupId>org.apache.maven.plugins</groupId>
+							<artifactId>maven-war-plugin</artifactId>
+							<configuration>
+								<archive>
+									<!-- Configure Maven Archiver directly: it overrides the WAR plugin's setting. -->
+									<recompressAddedZips>false</recompressAddedZips>
+								</archive>
+							</configuration>
+						</plugin>
+						<plugin>
+							<groupId>org.apache.maven.plugins</groupId>
+							<artifactId>maven-assembly-plugin</artifactId>
+							<configuration>
+								<recompressZippedFiles>false</recompressZippedFiles>
+							</configuration>
+						</plugin>
+					</plugins>
+				</pluginManagement>
+			</build>
 		</profile>
 		<profile>
 			<id>skipSlowTests</id>
@@ -1582,7 +1623,7 @@
 				<plugin>
 					<groupId>org.apache.maven.plugins</groupId>
 					<artifactId>maven-shade-plugin</artifactId>
-					<version>3.6.2</version>
+					<version>${maven-shade-plugin.version}</version>
 					<configuration>
 						<generateUniqueDependencyReducedPom>true</generateUniqueDependencyReducedPom>
 					</configuration>

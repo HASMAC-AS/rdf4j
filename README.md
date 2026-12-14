@@ -24,9 +24,19 @@ RDF4J is a multi-module [maven](https://maven.apache.org/index.html) project. It
 - `mvn verify` - compiles and runs all tests
 - `mvn package` - compiles, tests, and packages all modules
 - `mvn install` - compiles, tests, packages, and installs all artifacts in the local maven repository
-- `mvn -Pquick install` - compiles, packages and installs everything (skipping test execution)
+- `mvn -Pquick install` - compiles all main and test sources, packages and installs module artifacts (skipping test execution)
 
 These commands can be run from the project root to execute on the entire project or (if you're only interested in working with a particular module) from any module's subdirectory. 
+
+The quick profile compiles all tests, generates their benchmark harnesses, and packages the standalone benchmark launchers, including `testsuites/benchmark/target/rdf4j-benchmark.jar`. The `benchmarks` profile can also be combined with quick to build the additional module-specific benchmark assemblies.
+
+Quick builds use the `build-support` module's Maven Shade adapter to copy existing compressed archive entries after validating their contents, avoiding repeated compression. Service descriptors, benchmark metadata and manifests are still merged by Maven's standard transformers. Requests that require class relocation, source rewriting or other unsupported transformations use the standard shader. Regular builds keep Maven Shade's default implementation. For a partial quick build that uses Shade, first install the helper with a root build, or run from the root with `-pl <module> -am` so Maven builds the helper as well.
+
+Quick builds retain the complete Server, Workbench and distribution archives, including the compiled frontend. They avoid recompressing embedded JARs, so WARs and distribution ZIPs can be larger than in a regular build. The OSGi bundle is compressed once, after merging its service descriptors.
+
+Maven uses Parallel GC by default through `.mvn/jvm.config` to improve compilation throughput on HotSpot JVMs. This applies to Maven and its in-process compiler; forked test JVMs and separately launched servers keep their own settings. A server launched inside Maven inherits Maven's JVM settings. Parallel GC can use more memory than G1. Configure the heap for your machine through `MAVEN_OPTS`; the project does not impose a heap size or processor count.
+
+If you already select another collector, also disable this default to avoid selecting two collectors. With Maven 3, set `-XX:-UseParallelGC -XX:+UseG1GC` in `MAVEN_OPTS` to select G1, or adjust `.mvn/jvm.config` for your launcher.
 
 To build the full RDF4J project, including onejar and SDK files and full aggregated javadoc, from source, run:
 
