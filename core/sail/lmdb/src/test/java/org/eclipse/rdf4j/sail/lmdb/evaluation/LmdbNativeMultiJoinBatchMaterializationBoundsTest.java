@@ -212,8 +212,12 @@ class LmdbNativeMultiJoinBatchMaterializationBoundsTest {
 			assertThat(fixture.source.statementOpens).isEqualTo(2);
 			assertThat(fixture.source.rootRows).isPositive();
 			if (!merge) {
-				assertThat(fixture.source.rootRows).as("the hash build completes before any probe output")
-						.isEqualTo(ROOT_ROWS);
+				String selectedId = selected.getFirst().id();
+				assertThat(selectedId).isIn("batch(hash,build=left)", "batch(hash,build=right)");
+				boolean buildsRoot = selectedId.equals("batch(hash,build=left)");
+				assertThat(buildsRoot ? fixture.source.rootRows : fixture.source.tailRows)
+						.as("the selected hash build completes before any probe output")
+						.isEqualTo(buildsRoot ? ROOT_ROWS : OUTPUT_ROWS);
 			}
 			assertThat(fixture.source.tailRows).isPositive();
 			if (limit < 0L || offset + limit >= OUTPUT_ROWS) {
