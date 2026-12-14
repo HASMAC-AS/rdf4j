@@ -217,6 +217,39 @@ class LmdbNativeHashJoinCostCompletenessTest {
 	}
 
 	@Test
+	void anUnrelatedEntryBindingKeepsTheKernelHashQuote() {
+		Fixture fixture = fixture(100D, 1_000D, false);
+		assertThat(fixture.row.bind(3, 99L)).isTrue();
+		var plan = new LmdbNativeHashJoin.KernelHashPlan(fixture.right, fixture.left, new int[] { 0 }, 1_000_000,
+				100D);
+		try (var lowering = mockStatic(LmdbNativeKernelLowering.class)) {
+			lowering.when(() -> LmdbNativeKernelLowering.preferredRowHashPlan(fixture.join, fixture.row))
+					.thenReturn(plan);
+			var quote = LmdbNativeKernelHashCostQuote.quote(fixture.join, fixture.row, Feature.GENERATED_ROW,
+					100D, 8);
+			assertThat(quote).as("an entry binding outside both patterns does not change the private build").isNotNull();
+			assertThat(quote.startup().expected(Feature.HASH_BUILD_ROW)).isEqualTo(100D);
+		}
+	}
+
+	@Test
+	void anExpectedKernelCapRefusalPricesOnlyAcceptedRowsAndTheRetry() {
+		Fixture fixture = fixture(100D, 1_000D, false);
+		var plan = new LmdbNativeHashJoin.KernelHashPlan(fixture.right, fixture.left, new int[] { 0 }, 3, 100D);
+		try (var lowering = mockStatic(LmdbNativeKernelLowering.class)) {
+			lowering.when(() -> LmdbNativeKernelLowering.preferredRowHashPlan(fixture.join, fixture.row))
+					.thenReturn(plan);
+			var quote = LmdbNativeKernelHashCostQuote.quote(fixture.join, fixture.row, Feature.GENERATED_ROW,
+					100D, 8);
+			assertThat(quote.startup().expected(Feature.HASH_BUILD_ROW)).isEqualTo(3D);
+			assertThat(quote.total().expected(Feature.HASH_PROBE))
+					.as("the expected cap refusal retries the ordinary producer without probing the discarded table")
+					.isZero();
+			assertThat(quote.total().expected(Feature.GENERATED_ROW)).isPositive();
+		}
+	}
+
+	@Test
 	void assumedParallelSpeedupDoesNotReduceAHashBuildCeiling() {
 		Fixture fixture = fixture(100D, 10_000D, false);
 		var plan = new LmdbNativeHashJoin.KernelHashPlan(fixture.right, fixture.left, new int[] { 0 },
