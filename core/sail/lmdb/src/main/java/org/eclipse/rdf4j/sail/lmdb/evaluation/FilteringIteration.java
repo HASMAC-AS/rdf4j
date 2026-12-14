@@ -2373,7 +2373,19 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				}
 				if (producer instanceof PatternPlan pattern && pattern.p.isConstant()
 						&& (pattern.s.slot == slot || pattern.o.slot == slot)) {
-					domain = LmdbNativeFanOutFacts.keyDomain(row.source, pattern.p.constant, pattern.s.slot == slot);
+					boolean bySubject = pattern.s.slot == slot;
+					domain = LmdbNativeFanOutFacts.keyDomain(row.source, pattern.p.constant, bySubject);
+					if (domain == 0D) {
+						// A zero domain comes from exact metadata. Conflicting positive population evidence
+						// makes it unknown, so DISTINCT cannot erase the producer's materialization cost.
+						OptionalLong opposite = row.source.adjacencyKeyDomainCardinality(pattern.p.constant,
+								!bySubject);
+						OptionalLong population = row.source.exactPredicateCount(pattern.p.constant);
+						if (opposite.isPresent() && opposite.getAsLong() > 0L
+								|| population.isPresent() && population.getAsLong() > 0L) {
+							return Double.NaN;
+						}
+					}
 				}
 				break;
 			}
