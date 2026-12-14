@@ -347,7 +347,7 @@ final class LmdbNativeHashJoin {
 	static LmdbNativeCostQuote scalarFactorQuote(SlotPlan plan, RowState row, LmdbNativeCostQuote input) {
 		var bounds = LmdbNativeCostVectors.rowBounds(plan, row, row.boundMask());
 		var transport = LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.INTERPRETED_ROW,
-				LmdbNativeCostVectors.expectedRows(input.outputRows(), bounds, row), bounds);
+				LmdbNativeJoinInputCost.boundedEstimate(input.outputRows(), bounds, row), bounds);
 		return new LmdbNativeCostQuote(input.startup(), input.streaming().plus(transport), input.outputRows(),
 				input.ordered(), input.distinct(), input.chunked(), input.inputSpread(), input.outputProvenEmpty());
 	}
@@ -360,7 +360,7 @@ final class LmdbNativeHashJoin {
 		var work = LmdbNativePlanExecutionProfile.profile(plan, row, mask,
 				LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL)
 				.plus(LmdbNativeCostVectors.boundedRows(rowFeature,
-						LmdbNativeCostVectors.expectedRows(outputRows, bounds, row), bounds));
+						LmdbNativeJoinInputCost.boundedEstimate(outputRows, bounds, row), bounds));
 		if (outputRows > 0D && Double.isFinite(outputRows) && capacity > 0) {
 			return new LmdbNativeCostQuote(LmdbNativeCostVector.zero(), LmdbNativeCostVector.zero(), outputRows,
 					false, false, new LmdbNativeCostQuote.ChunkedWork(work, outputRows, capacity));
@@ -392,9 +392,7 @@ final class LmdbNativeHashJoin {
 	}
 
 	private static double expectedRows(SlotPlan plan, RowState row) {
-		long mask = row.boundMask();
-		return LmdbNativeCostVectors.expectedRows(LmdbNativeCostVectors.rows(plan, row, mask),
-				LmdbNativeCostVectors.rowBounds(plan, row, mask), row);
+		return LmdbNativeJoinInputCost.expectedRows(plan, row, row.boundMask());
 	}
 
 	/**
@@ -419,12 +417,10 @@ final class LmdbNativeHashJoin {
 		var probeBounds = LmdbNativeCostVectors.rowBounds(probe, row, mask);
 		var matches = new LmdbNativeWork.RowBounds(0D,
 				LmdbNativeCostVectors.productBounds(buildBounds, probeBounds).high());
-		double buildRows = LmdbNativeCostVectors.expectedRows(LmdbNativeCostVectors.rows(build, row, mask),
-				buildBounds, row);
-		double probeRows = LmdbNativeCostVectors.expectedRows(LmdbNativeCostVectors.rows(probe, row, mask),
-				probeBounds, row);
+		double buildRows = LmdbNativeJoinInputCost.expectedRows(build, row, mask);
+		double probeRows = LmdbNativeJoinInputCost.expectedRows(probe, row, mask);
 		double outputRows = outputRows(plan, row);
-		double expectedMatches = LmdbNativeCostVectors.expectedRows(outputRows, matches, row);
+		double expectedMatches = LmdbNativeJoinInputCost.boundedEstimate(outputRows, matches, row);
 		var batchRow = LmdbNativeCostVector.Feature.BATCH_ROW;
 		var emittedRow = factorOutput ? LmdbNativeCostVector.Feature.INTERPRETED_ROW : batchRow;
 		long payload = build.producedMask() & ~(probe.producedMask() & build.producedMask() & ~mask);
@@ -436,8 +432,9 @@ final class LmdbNativeHashJoin {
 				? new LmdbNativeWork.RowBounds(0D, Math.min(probeBounds.high(), matches.high())) : matches;
 		int rowCap = Math.max(1, Integer.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS));
 		boolean expectedRefusal = buildRows > rowCap;
-		var buildAccess = build instanceof PatternPlan
-				? LmdbNativeCostVectors.plan(build, row, mask, batchRow)
+		var buildAccess = build instanceof PatternPlan pattern
+				? LmdbNativeJoinInputCost.patternWork(pattern, row, mask,
+						LmdbNativeCostVectors.plan(build, row, mask, batchRow), batchRow, buildRows)
 				: LmdbNativePlanExecutionProfile.profile(build, row, mask,
 						LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL);
 		if (expectedRefusal && build instanceof PatternPlan) {
@@ -450,7 +447,8 @@ final class LmdbNativeHashJoin {
 				.plus(LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.HASH_BUILD_ROW,
 						Math.min(buildRows, rowCap), inserted));
 		var probeWork = buildBounds.high() == 0D ? LmdbNativeCostVector.zero()
-				: LmdbNativeCostVectors.plan(probe, row, mask, batchRow)
+				: LmdbNativeJoinInputCost.patternWork(probe, row, mask,
+						LmdbNativeCostVectors.plan(probe, row, mask, batchRow), batchRow, probeRows)
 						.plus(LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.HASH_PROBE,
 								probeRows, probeBounds));
 		var emission = LmdbNativeCostVectors.boundedRows(emittedRow, emittedRows, emittedBounds);

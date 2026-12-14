@@ -217,6 +217,31 @@ class LmdbNativeHashJoinCostCompletenessTest {
 	}
 
 	@Test
+	void hashInputExpectationsRespectTheCapturedPhysicalCeiling() {
+		Fixture fixture = fixture(300_000D, 500_000D, false);
+		var quote = LmdbNativeHashJoin.costQuote(fixture.join, fixture.right, fixture.left, fixture.row, 8);
+		assertThat(quote.startup().expected(Feature.HASH_BUILD_ROW)).isEqualTo(100_000D);
+		assertThat(quote.startup().expected(Feature.BATCH_ROW))
+				.as("a returned build row cannot exceed the complete captured source population")
+				.isLessThanOrEqualTo(100_000D);
+		assertThat(quote.total().expected(Feature.HASH_PROBE)).isEqualTo(100_000D);
+	}
+
+	@Test
+	void impossibleSamplesCannotRejectAPhysicallyBoundedMemoryReservation() {
+		System.setProperty(LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, "true");
+		Fixture fixture = fixture(300_000D, 500_000D, false);
+		long budget = LmdbNativeHashJoin.estimateBuildBytes(100_000L, 1, 1);
+		LmdbNativeHashJoin.queryMemoryOverride = LmdbQueryMemoryManager.createForTesting(budget, budget);
+		try (var proposal = LmdbNativeHashJoin.propose(fixture.join, fixture.row, 8)) {
+			assertThat(proposal).as("both build populations are bounded by 100000 captured statements").isNotNull();
+			assertThat(proposal.costQuote().startup().expected(Feature.HASH_BUILD_ROW)).isEqualTo(100_000D);
+		}
+		assertThat(fixture.source.opened).isEmpty();
+		assertThat(LmdbNativeHashJoin.queryMemoryOverride.usedBytes()).isZero();
+	}
+
+	@Test
 	void genericEncounterOrderDisablesBatchHashReordering() throws Exception {
 		Fixture fixture = fixture(20_000D, 5_000D, false);
 		fixture.row.encounterOrderRequired = true;

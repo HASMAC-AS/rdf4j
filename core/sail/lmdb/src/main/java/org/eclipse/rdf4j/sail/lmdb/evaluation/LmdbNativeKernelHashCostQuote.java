@@ -38,7 +38,7 @@ final class LmdbNativeKernelHashCostQuote {
 			return null;
 		}
 		outputRows = alignedOutputRows(join, row, outputRows);
-		double buildRows = plan.buildRowsEstimate;
+		double buildRows = expectedBuildRows(plan, row);
 		double probeRows = expectedRows(plan.probe, row, row.boundMask());
 		if (!finite(buildRows) || !finite(probeRows)) {
 			return null;
@@ -53,7 +53,7 @@ final class LmdbNativeKernelHashCostQuote {
 		// fall back to the ordinary chain. Retain all ceilings without charging those alternatives as preferred
 		// streaming work or asserting that the hash build is unavoidable.
 		LmdbNativeCostVector retry = fallbackVector(join, plan, row, rowFeature);
-		if (expectedRefusal(plan)) {
+		if (expectedRefusal(plan, row)) {
 			probes = withAlternativeBounds(LmdbNativeCostVector.zero(), probes);
 			emission = withAlternativeBounds(retry, emission);
 		} else {
@@ -118,7 +118,7 @@ final class LmdbNativeKernelHashCostQuote {
 			return null;
 		}
 		double probeRows = expectedRows(plan.probe, row, row.boundMask());
-		if (!finite(plan.buildRowsEstimate) || !finite(probeRows)) {
+		if (!finite(expectedBuildRows(plan, row)) || !finite(probeRows)) {
 			return null;
 		}
 		// Fresh endpoints lower to by-subject EnumerateAdjKeys; HashProbe stops orientation reversal. Exactly
@@ -154,7 +154,7 @@ final class LmdbNativeKernelHashCostQuote {
 		LmdbNativeCostVector emission = matchVector(plan, row, rowFeature, outputRows)
 				.plus(filterVector(join, plan, row, rowFeature));
 		LmdbNativeCostVector retry = replayBounds(fallbackVector(join, plan, row, rowFeature), 1D, fallbackCeiling);
-		if (expectedRefusal(plan)) {
+		if (expectedRefusal(plan, row)) {
 			probeWork = withAlternativeBounds(LmdbNativeCostVector.zero(), probeWork);
 			emission = withAlternativeBounds(retry, emission);
 		} else {
@@ -230,17 +230,23 @@ final class LmdbNativeKernelHashCostQuote {
 		if (plan.build.range == null && LmdbNativeKernelLowering.scanSourcesEnabled()) {
 			access = withAlternativeBounds(access, scanPattern(plan.build, row, row.boundMask(), rowFeature));
 		}
-		access = withRowCeiling(access, rowFeature, rows);
+		double buildRows = expectedBuildRows(plan, row);
+		access = LmdbNativeJoinInputCost.patternWork(plan.build, row, row.boundMask(), access, rowFeature, buildRows);
 		int cap = Math.max(1, plan.maxBuildRows);
-		if (expectedRefusal(plan)) {
-			access = expectedBuildPrefix(access, Math.min(1D, (cap + 1D) / plan.buildRowsEstimate));
+		if (expectedRefusal(plan, row)) {
+			access = expectedBuildPrefix(access, Math.min(1D, (cap + 1D) / buildRows));
 		}
 		var inserted = new LmdbNativeWork.RowBounds(0D, Math.min(cap, rows.high()));
-		return access.plus(rowOccurrences(Feature.HASH_BUILD_ROW, Math.min(plan.buildRowsEstimate, cap), inserted));
+		return access.plus(rowOccurrences(Feature.HASH_BUILD_ROW, Math.min(buildRows, cap), inserted));
 	}
 
-	private static boolean expectedRefusal(LmdbNativeHashJoin.KernelHashPlan plan) {
-		return plan.buildRowsEstimate > Math.max(1, plan.maxBuildRows);
+	private static boolean expectedRefusal(LmdbNativeHashJoin.KernelHashPlan plan, RowState row) {
+		return expectedBuildRows(plan, row) > Math.max(1, plan.maxBuildRows);
+	}
+
+	private static double expectedBuildRows(LmdbNativeHashJoin.KernelHashPlan plan, RowState row) {
+		return LmdbNativeJoinInputCost.boundedEstimate(plan.buildRowsEstimate,
+				plan.build.rowBounds(row, row.boundMask()), row);
 	}
 
 	private static LmdbNativeCostVector expectedBuildPrefix(LmdbNativeCostVector full, double fraction) {
@@ -273,7 +279,7 @@ final class LmdbNativeKernelHashCostQuote {
 				? LmdbNativePlanExecutionProfile.kernelVector(plan.probe, row, row.boundMask(), rowFeature)
 				: scanPattern(plan.probe, row, row.boundMask(), rowFeature);
 		LmdbNativeWork.RowBounds rows = plan.probe.rowBounds(row, row.boundMask());
-		return withRowCeiling(access, rowFeature, rows)
+		return LmdbNativeJoinInputCost.patternWork(plan.probe, row, row.boundMask(), access, rowFeature, probeRows)
 				.plus(rowOccurrences(Feature.HASH_PROBE, probeRows, rows));
 	}
 
@@ -322,16 +328,6 @@ final class LmdbNativeKernelHashCostQuote {
 		return LmdbNativeCostVector.bounds(feature, 0D, expected, rowCeiling(rows, expected));
 	}
 
-	private static LmdbNativeCostVector withRowCeiling(LmdbNativeCostVector vector, Feature rowFeature,
-			LmdbNativeWork.RowBounds rows) {
-		LmdbNativeCostVector.Builder result = LmdbNativeCostVector.builder();
-		for (Feature feature : Feature.values()) {
-			result.add(feature, feature == rowFeature ? 0D : vector.low(feature), vector.expected(feature),
-					feature == rowFeature ? Math.max(vector.high(feature), rowCeiling(rows, vector.expected(feature)))
-							: vector.high(feature));
-		}
-		return result.build();
-	}
 
 	private static double rowCeiling(LmdbNativeWork.RowBounds rows, double expected) {
 		double high = finite(rows.high()) ? rows.high() : LmdbNativeCostQuote.UNBOUNDED_COUNT;
@@ -417,7 +413,9 @@ final class LmdbNativeKernelHashCostQuote {
 		}
 		LmdbNativeAccessFacts.Quote preferred = facts.quote(pattern.physicalMask(mask));
 		LmdbNativeAccessFacts.Quote scan = preferred.withoutAdjacency();
-		return scan.vector(pattern.accessProfile.sources(), 1).plus(LmdbNativeCostVectors.perRow(rowFeature, rows));
+		return LmdbNativeJoinInputCost.patternWork(pattern, row, mask,
+				scan.vector(pattern.accessProfile.sources(), 1).plus(LmdbNativeCostVectors.perRow(rowFeature, rows)),
+				rowFeature, rows);
 	}
 
 	private static LmdbNativeCostVector withAlternativeBounds(LmdbNativeCostVector preferred,
@@ -431,8 +429,7 @@ final class LmdbNativeKernelHashCostQuote {
 	}
 
 	private static double expectedRows(PatternPlan pattern, RowState row, long mask) {
-		return LmdbNativeCostVectors.expectedRows(LmdbNativeCostVectors.rows(pattern, row, mask),
-				pattern.rowBounds(row, mask), row);
+		return LmdbNativeJoinInputCost.expectedRows(pattern, row, mask);
 	}
 
 	private static boolean finite(double count) {
