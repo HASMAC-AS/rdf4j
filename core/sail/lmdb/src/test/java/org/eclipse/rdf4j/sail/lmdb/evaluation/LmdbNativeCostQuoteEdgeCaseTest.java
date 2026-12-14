@@ -92,6 +92,30 @@ class LmdbNativeCostQuoteEdgeCaseTest {
 		assertThat(vector.high(Feature.INDEX_SEEK)).isEqualTo(3D);
 	}
 
+	@Test
+	void aBoundMultiValuePatternQuotesItsFilteredFallback() {
+		RowState row = LmdbNativeCostVectorsTest.row(100L);
+		row.bind(0, 99L);
+		PatternPlan fallback = pattern(ContextConstraint.UNRESTRICTED);
+		MultiValuePatternPlan multi = new MultiValuePatternPlan(row.source, 0, new long[] { 11L, 12L },
+				new PatternPlan[] { fallback, fallback }, fallback);
+		LmdbNativeCostVector vector = LmdbNativeCostVectors.plan(multi, row, 1L, Feature.BATCH_ROW);
+		assertThat(vector.expected(Feature.INDEX_SEEK)).isEqualTo(1D);
+		assertThat(vector.expected(Feature.MEMBERSHIP_TEST)).isPositive();
+	}
+
+	@Test
+	void aHypotheticallySelectedMultiValueProbeRetainsItsFullEnumerationCeiling() {
+		RowState row = LmdbNativeCostVectorsTest.row(100L);
+		PatternPlan alternative = pattern(ContextConstraint.UNRESTRICTED);
+		MultiValuePatternPlan multi = new MultiValuePatternPlan(row.source, 0, new long[] { 11L, 12L },
+				new PatternPlan[] { alternative, alternative }, null);
+		LmdbNativeCostVector vector = LmdbNativeCostVectors.plan(multi, row, 1L, Feature.BATCH_ROW);
+		assertThat(vector.expected(Feature.INDEX_SEEK)).isEqualTo(1D);
+		assertThat(vector.low(Feature.INDEX_SEEK)).isZero();
+		assertThat(vector.high(Feature.INDEX_SEEK)).isEqualTo(2D);
+	}
+
 	private static PatternPlan pattern(ContextConstraint contexts) {
 		int[][] prefixes = new int[StatementOrder.values().length + 1][16];
 		for (int[] row : prefixes) {

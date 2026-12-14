@@ -473,15 +473,8 @@ final class LmdbNativeCostVectors {
 		if (plan instanceof ValuesPlan values) {
 			return perRow(rowFeature, values.rows.length);
 		}
-		if (plan instanceof MultiValuePatternPlan multi && multi.alternatives.length > 0) {
-			// every alternative is positioned on its own: their access adds up, one row feature per row
-			LmdbNativeCostVector total = LmdbNativeCostVector.zero();
-			for (PatternPlan alternative : multi.alternatives) {
-				total = total.plus(pattern(alternative, row, boundMask));
-			}
-			boolean selected = multi.constrainedSlot >= 0 && (boundMask & (1L << multi.constrainedSlot)) != 0L;
-			return (selected ? total.scale(1D / multi.alternatives.length) : total)
-					.plus(perInputRow(rowFeature, 1D, plan, row, boundMask));
+		if (plan instanceof MultiValuePatternPlan multi) {
+			return multiValue(multi, row, boundMask, rowFeature);
 		}
 		if (plan instanceof UnionPlan union) {
 			return plan(union.left, row, boundMask, rowFeature).plus(plan(union.right, row, boundMask, rowFeature));
@@ -525,6 +518,64 @@ final class LmdbNativeCostVectors {
 		LmdbNativeWork work = plan.estimateWork(row, boundMask);
 		return work.known() ? LmdbNativeCostQuote.ofWork(work, Double.NaN).total()
 				: unpriced(plan, row, boundMask, rowFeature);
+	}
+
+	/** Mirrors the runtime's filtered fallback and the selected or enumerated constant probes. */
+	private static LmdbNativeCostVector multiValue(MultiValuePatternPlan multi, RowState row, long mask,
+			Feature rowFeature) {
+		long constrained = multi.constrainedSlot < 0 ? 0L : 1L << multi.constrainedSlot;
+		long entry = row == null ? 0L : row.boundMask() & mask;
+		if (multi.fallback != null) {
+			long fallbackMask = multi.fallback.producedMask() | constrained;
+			if ((mask & fallbackMask) != 0L) {
+				LmdbNativeCostVector filtered = plan(multi.fallback, row, mask, rowFeature)
+						.plus(perInputRow(Feature.INTERPRETED_ROW, 1D, multi.fallback, row, mask))
+						.plus(perInputRow(Feature.MEMBERSHIP_TEST, multi.constants.length, multi.fallback, row, mask));
+				if ((entry & fallbackMask) != 0L) {
+					return filtered;
+				}
+				// A hypothetical binding may be absent; the actual cursor then enumerates its alternatives.
+				return alternativeEnvelope(filtered,
+						multiValueAlternatives(multi, row, mask & ~fallbackMask, entry, constrained, rowFeature));
+			}
+		}
+		return multiValueAlternatives(multi, row, mask, entry, constrained, rowFeature);
+	}
+
+	private static LmdbNativeCostVector multiValueAlternatives(MultiValuePatternPlan multi, RowState row, long mask,
+			long entry, long constrained, Feature rowFeature) {
+		if ((entry & constrained) != 0L) {
+			long value = row.slots[multi.constrainedSlot];
+			for (int i = 0; i < multi.constants.length; i++) {
+				if (multi.constants[i] == value) {
+					return plan(multi.alternatives[i], row, mask, rowFeature);
+				}
+			}
+			return LmdbNativeCostVector.zero();
+		}
+		LmdbNativeCostVector total = LmdbNativeCostVector.zero();
+		for (PatternPlan alternative : multi.alternatives) {
+			total = total.plus(plan(alternative, row, mask, rowFeature));
+		}
+		if ((mask & constrained) == 0L || multi.alternatives.length == 0) {
+			return total;
+		}
+		// One alternative is expected, but an unknown key can miss and an unbound key opens all of them.
+		LmdbNativeCostVector.Builder selected = LmdbNativeCostVector.builder();
+		for (Feature feature : Feature.values()) {
+			selected.add(feature, 0D, total.expected(feature) / multi.alternatives.length, total.high(feature));
+		}
+		return selected.build();
+	}
+
+	private static LmdbNativeCostVector alternativeEnvelope(LmdbNativeCostVector expected,
+			LmdbNativeCostVector alternative) {
+		LmdbNativeCostVector.Builder result = LmdbNativeCostVector.builder();
+		for (Feature feature : Feature.values()) {
+			result.add(feature, Math.min(expected.low(feature), alternative.low(feature)), expected.expected(feature),
+					Math.max(expected.high(feature), alternative.high(feature)));
+		}
+		return result.build();
 	}
 
 	/**
