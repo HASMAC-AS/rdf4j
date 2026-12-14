@@ -57,7 +57,7 @@ class LmdbNativeEmptyJoinConsumerQuoteTest {
 		}, LmdbNativeWork.ZERO, LmdbNativeWork.ZERO, 0D, "batch(merge)", () -> {
 		}).withCostQuote(physical);
 		Method wrap = NativeRowsStep.class.getDeclaredMethod("wrapBatchProposal", LmdbNativeStrategyProposal.class,
-				RowState.class, MultiJoinPlan.class, int.class, boolean.class);
+				RowState.class, SlotPlan.class, int.class, boolean.class);
 		wrap.setAccessible(true);
 		try (producer) {
 			@SuppressWarnings("unchecked")

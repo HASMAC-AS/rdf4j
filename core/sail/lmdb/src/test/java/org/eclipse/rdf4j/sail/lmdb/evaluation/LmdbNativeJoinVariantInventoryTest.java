@@ -36,7 +36,36 @@ import org.junit.jupiter.api.Test;
 
 class LmdbNativeJoinVariantInventoryTest {
 
-
+	@Test
+	void bushyHashBuildKeepsItsPhysicalStartupInTheRootDecision() throws Exception {
+		StatsSource statistics = new StatsSource(100_000L).predicate(1L, 3D, 3_000L)
+				.predicate(2L, 2D, 3_000L);
+		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class, delegatesTo(statistics));
+		RowState row = row(source);
+		PatternPlan left = edge(0, 1L, 1, 9_000D);
+		PatternPlan right = edge(0, 2L, 2, 6_000D);
+		JoinPlan input = new JoinPlan(left, new FilterPlan(right, ignored -> true, right.producedMask()));
+		NativeRowsStep step = new NativeRowsStep(source, input, row.layout, new int[] { 0, 1, 2 },
+				new String[] { "a", "b", "c" }, false, new int[0], new boolean[0], 0L, 1L, false, null, null,
+				null, Set.of(), null, null);
+		List<LmdbNativeDecisionRecord> decisions = new ArrayList<>();
+		LmdbNativeDispatchLoop.observeDecisions((record, label) -> decisions.add(record));
+		try (QueryExplanationContext ignored = QueryExplanationContext.enter(Explanation.Level.Optimized)) {
+			step.explainStrategies();
+		} finally {
+			LmdbNativeDispatchLoop.observeDecisions(null);
+			row.memoryScope.close();
+		}
+		var builds = decisions.stream()
+				.flatMap(record -> record.entries().stream())
+				.filter(LmdbNativeDecisionRecord.Entry::admitted)
+				.filter(entry -> entry.id().equals("batch(hash,bushy)"))
+				.toList();
+		assertThat(builds).as("the root must see the actual one-time bushy build").hasSize(1);
+		assertThat(builds.getFirst().features().expected(LmdbNativeCostVector.Feature.HASH_BUILD_ROW))
+				.isEqualTo(6_000D);
+		verify(source, never()).statements(anyLong(), anyLong(), anyLong(), anyLong());
+	}
 
 	@Test
 	void failedVariantDecorationReleasesTheWholeAdmissionWithoutOpening() {

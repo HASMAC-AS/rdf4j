@@ -2195,6 +2195,25 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			return List.of(wrapBatchProposal(wildcard, row, multiJoin, capacity, false));
 		}
 		if (multiJoin == null) {
+			if (arg instanceof JoinPlan join
+					&& !(join.right instanceof PatternPlan right && !right.p.isConstant())) {
+				LmdbNativeStrategyProposal<BatchCursor> bushy = LmdbNativeHashJoin.proposeBushy(join, row, capacity);
+				if (bushy != null) {
+					LmdbNativeCostQuote fallback = LmdbNativeHashJoin.batchFallbackQuote(join, row, capacity);
+					LmdbNativeStrategyProposal<BatchCursor> chain = new LmdbNativeStrategyProposal<BatchCursor>(
+							() -> new RowBatchCursor(join.open(row), row), LmdbNativeWork.UNKNOWN,
+							LmdbNativeWork.ZERO, fallback.outputRows(), "batch(chain)", () -> {
+							}).withCostQuote(fallback);
+					try {
+						return List.of(wrapBatchProposal(bushy, row, join, capacity, true),
+								wrapBatchProposal(chain, row, join, capacity, true));
+					} catch (RuntimeException | Error failure) {
+						KernelRuntime.closeResource(bushy, failure);
+						KernelRuntime.closeResource(chain, failure);
+						throw failure;
+					}
+				}
+			}
 			boolean directPatternBatch = arg instanceof PatternPlan pattern && pattern.p.isConstant();
 			LmdbNativeStrategyProposal<NativeUnorderedInput> direct = planProposal(
 					() -> openDirectBatch(row, capacity), LmdbNativeAttemptMetrics.PATH_BATCH, arg,
@@ -2222,7 +2241,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	}
 
 	private LmdbNativeStrategyProposal<NativeUnorderedInput> wrapBatchProposal(
-			LmdbNativeStrategyProposal<BatchCursor> producer, RowState row, MultiJoinPlan multiJoin,
+			LmdbNativeStrategyProposal<BatchCursor> producer, RowState row, SlotPlan input,
 			int capacity, boolean ordinaryBatch) {
 		LmdbNativeStrategyProposal<NativeUnorderedInput> wrapped = producer.map(
 				cursor -> acceptBatch(row, cursor, capacity, producer.tag), producer.tag);
@@ -2231,13 +2250,13 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			return wrapped;
 		}
 		if (quote != null && ordinaryBatch && distinct) {
-			quote = unorderedRootConsumerQuote(quote, quote.outputRows(), multiJoin.derivedPlan(row).order, row,
-					capacity, LmdbNativeCostVectors.rowBounds(multiJoin, row, row.boundMask()).high());
+			quote = unorderedRootConsumerQuote(quote, quote.outputRows(), input instanceof MultiJoinPlan join ? join.derivedPlan(row).order : new SlotPlan[] { input }, row,
+					capacity, LmdbNativeCostVectors.rowBounds(input, row, row.boundMask()).high());
 		} else if (quote != null && ordinaryBatch && orderSlots.length == 0) {
 			// Native IDs are materialized at this root, after the chosen join's physical work.
 			LmdbNativeCostVector materialization = LmdbNativeCostVectors.boundedRows(
 					LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION, quote.outputRows(),
-					LmdbNativeCostVectors.rowBounds(multiJoin, row, row.boundMask()));
+					LmdbNativeCostVectors.rowBounds(input, row, row.boundMask()));
 			quote = new LmdbNativeCostQuote(quote.startup(), quote.streaming().plus(materialization),
 					quote.outputRows(), quote.ordered(), quote.distinct(), quote.chunked(), quote.inputSpread(), quote.outputProvenEmpty());
 		}
