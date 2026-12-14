@@ -214,9 +214,13 @@ class LmdbNativeAccessFactsTest {
 		try (Fixture single = Fixture.open(directory.resolve("ordered-sort-quote"), "spoc", false);
 				Fixture covering = Fixture.open(directory.resolve("ordered-index-quote"), "spoc,posc", false)) {
 			var missing = LmdbNativeAccessFacts.forPattern(single.pattern(StatementOrder.O), single.source)
-					.quote(0).withoutAdjacency().vector(1, 1);
+					.quote(0)
+					.withoutAdjacency()
+					.vector(1, 1);
 			var indexed = LmdbNativeAccessFacts.forPattern(covering.pattern(StatementOrder.O), covering.source)
-					.quote(0).withoutAdjacency().vector(1, 1);
+					.quote(0)
+					.withoutAdjacency()
+					.vector(1, 1);
 			assertThat(missing.expected(LmdbNativeCostVector.Feature.SORT_N_LOG2_N)).isPositive();
 			assertThat(missing.high(LmdbNativeCostVector.Feature.SORT_N_LOG2_N))
 					.isGreaterThanOrEqualTo(missing.expected(LmdbNativeCostVector.Feature.SORT_N_LOG2_N));
@@ -226,7 +230,8 @@ class LmdbNativeAccessFactsTest {
 
 	@Test
 	void adjacencyContextOrderingQuotesSpillSortAsSortWork() throws IOException {
-		try (Fixture fixture = Fixture.open(directory.resolve("adjacency-context-order"), "spoc", true)) {
+		// Both plane grouping indexes are needed to build adjacency; neither provides context order.
+		try (Fixture fixture = Fixture.open(directory.resolve("adjacency-context-order"), "spoc,posc", true)) {
 			var quote = LmdbNativeAccessFacts.forPattern(fixture.pattern(StatementOrder.C), fixture.source).quote(0);
 			assertThat(quote.selectedSource()).isEqualTo(LmdbNativeAccessFacts.Source.ADJACENCY);
 			LmdbNativeCostVector vector = quote.vector(1, 1);
@@ -278,7 +283,9 @@ class LmdbNativeAccessFactsTest {
 					connection.commit();
 				}
 				if (adjacency) {
-					assertThat(AdjacencyEngagementTestAccess.buildNow(store)).as("adjacency built").isTrue();
+					assertThat(AdjacencyEngagementTestAccess.buildNow(store))
+							.as("adjacency built: %s", AdjacencyEngagementTestAccess.publicationDiagnostics(store))
+							.isTrue();
 				}
 				dataset = NativeQuerySourceAccess.openExplicitDataset(store);
 				NativeLmdbQuerySource source = (NativeLmdbQuerySource) dataset;
