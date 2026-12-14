@@ -508,7 +508,8 @@ final class LmdbNativeCostVectors {
 		}
 		if (plan instanceof MultiJoinPlan multiJoin) {
 			MultiJoinPlan.OrderedPlan ordered = multiJoin.derivedPlan(boundMask);
-			return chain(ordered.order, ordered.order.length, row, boundMask, rowFeature);
+			return chain(ordered.order, ordered.order.length, row, boundMask, rowFeature,
+					multiJoin.filters, ordered.filterDepth);
 		}
 		if (plan instanceof NativeAliasJoinPlan alias) {
 			return plan(alias.original, row, boundMask, rowFeature);
@@ -635,6 +636,11 @@ final class LmdbNativeCostVectors {
 	/** A nested-loop chain: each child is probed once per row of the prefix before it. */
 	static LmdbNativeCostVector chain(SlotPlan[] children, int length, RowState row, long boundMask,
 			Feature rowFeature) {
+		return chain(children, length, row, boundMask, rowFeature, null, null);
+	}
+
+	private static LmdbNativeCostVector chain(SlotPlan[] children, int length, RowState row, long boundMask,
+			Feature rowFeature, MaskedFilter[] filters, int[] filterDepth) {
 		LmdbNativeCostVector total = LmdbNativeCostVector.zero();
 		double prefixRows = 1D;
 		LmdbNativeWork.RowBounds prefixBounds = LmdbNativeWork.RowBounds.ONE;
@@ -647,6 +653,24 @@ final class LmdbNativeCostVectors {
 			prefixBounds = productBounds(prefixBounds, childBounds);
 			prefixRows = Math.min(Double.MAX_VALUE, prefixRows * childRows);
 			mask |= children[i].producedMask();
+			if (filters != null) {
+				for (int f = 0; f < filters.length; f++) {
+					if (filterDepth[f] == i) {
+						total = total.plus(LmdbNativePlanExecutionProfile.nativeFilter(filters[f].filter,
+								row, mask, prefixRows, prefixBounds));
+						prefixBounds = new LmdbNativeWork.RowBounds(0D, prefixBounds.high());
+					}
+				}
+			}
+		}
+		if (filters != null) {
+			for (int f = 0; f < filters.length; f++) {
+				if (filterDepth[f] < 0 || filterDepth[f] >= length) {
+					total = total.plus(LmdbNativePlanExecutionProfile.nativeFilter(filters[f].filter,
+							row, mask, prefixRows, prefixBounds));
+					prefixBounds = new LmdbNativeWork.RowBounds(0D, prefixBounds.high());
+				}
+			}
 		}
 		return total;
 	}

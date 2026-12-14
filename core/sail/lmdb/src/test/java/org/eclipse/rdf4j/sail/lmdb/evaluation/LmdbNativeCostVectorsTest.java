@@ -105,6 +105,31 @@ class LmdbNativeCostVectorsTest {
 	}
 
 	@Test
+	void multiJoinFiltersArePricedAtTheirOwnPrefixPopulation() {
+		RowState row = row(1000L);
+		ValuesPlan first = new ValuesPlan(new ValuesRow[] {
+				new ValuesRow(new int[] { 0 }, new long[] { 1L }),
+				new ValuesRow(new int[] { 0 }, new long[] { 2L }) });
+		ValuesPlan second = new ValuesPlan(new ValuesRow[] {
+				new ValuesRow(new int[0], new long[0]),
+				new ValuesRow(new int[0], new long[0]),
+				new ValuesRow(new int[0], new long[0]) });
+		SlotPlan[] children = { first, second };
+		MultiJoinPlan join = new MultiJoinPlan(children, new MaskedFilter[] {
+				new MaskedFilter(ignored -> true, 1L, 0),
+				new MaskedFilter(ignored -> true, 1L, 1) });
+		LmdbNativeCostVector work = LmdbNativeCostVectors.plan(join, row, 0L, Feature.BATCH_ROW);
+		assertThat(work.expected(Feature.INTERPRETED_ROW)).isEqualTo(8D);
+		assertThat(work.expected(Feature.BATCH_ROW)).isEqualTo(8D);
+		assertThat(work.low(Feature.INTERPRETED_ROW)).isZero();
+
+		MultiJoinPlan emptyJoin = new MultiJoinPlan(new SlotPlan[0],
+				new MaskedFilter[] { new MaskedFilter(ignored -> true, 0L) });
+		assertThat(LmdbNativeCostVectors.plan(emptyJoin, row, 0L, Feature.BATCH_ROW)
+				.expected(Feature.INTERPRETED_ROW)).isEqualTo(1D);
+	}
+
+	@Test
 	void aSliceCapsTheOutputEstimateEvenWhenItsInputWorkIsUnpriced() {
 		var unknown = new StatementPattern(new Var("s"), new Var("p"), new Var("o"));
 		var limited = new Slice(new Order(unknown), 3, 5);
