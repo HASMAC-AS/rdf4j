@@ -37,7 +37,8 @@ final class LmdbNativeKernelHashCostQuote {
 		if (fillRows < 1) {
 			return null;
 		}
-		outputRows = alignedOutputRows(join, row, outputRows);
+		boolean provenEmpty = outputBounds(plan, row).high() == 0D;
+		outputRows = provenEmpty ? 0D : alignedOutputRows(join, row, outputRows);
 		double buildRows = expectedBuildRows(plan, row);
 		double probeRows = expectedRows(plan.probe, row, row.boundMask());
 		if (!finite(buildRows) || !finite(probeRows)) {
@@ -69,11 +70,14 @@ final class LmdbNativeKernelHashCostQuote {
 		}
 		LmdbNativeCostVector startup = LmdbNativeCostVector.point(Feature.OPEN, 1D)
 				.plus(withAlternativeBounds(build, LmdbNativeCostVector.zero())).plus(probeStartup);
+		if (provenEmpty) {
+			return emptyOutputQuote(startup, probes.plus(scanAccess).plus(emission));
+		}
 		if (!usableOutput) {
 			// Output estimates do not decide whether the physical inputs must be built and probed. Without a
 			// usable output population, keep both in full rather than inventing a fraction or output-buffer count.
-			// This helper has no exact-empty proof: a sampled zero may still visit matching payloads and allocate
-			// consumer BindingSets. Keep those ceilings unknown without inventing a nonzero expected cardinality.
+			// A sampled zero may still visit matching payloads and allocate consumer BindingSets. Keep those
+			// ceilings unknown without inventing a nonzero expected cardinality.
 			LmdbNativeCostVector producer = probes.plus(scanAccess).plus(emission)
 					.plus(LmdbNativeCostVector.bounds(Feature.OUTPUT_MATERIALIZATION, 0D, 0D,
 							LmdbNativeCostQuote.UNBOUNDED_COUNT));
@@ -142,6 +146,9 @@ final class LmdbNativeKernelHashCostQuote {
 		work = withAlternativeBounds(work, scanChain(input, row, rowFeature));
 		var bounds = new LmdbNativeWork.RowBounds(0D, LmdbNativeCostVectors.rowBounds(input, row, mask).high());
 		LmdbNativeCostVector startup = LmdbNativeCostVector.point(Feature.OPEN, 1D);
+		if (bounds.high() == 0D) {
+			return emptyOutputQuote(startup, work);
+		}
 		if (!(outputRows > 0D) || !Double.isFinite(outputRows)) {
 			return new LmdbNativeCostQuote(startup,
 					work.plus(LmdbNativeCostVector.bounds(Feature.OUTPUT_MATERIALIZATION, 0D, 0D,
@@ -162,7 +169,8 @@ final class LmdbNativeKernelHashCostQuote {
 		if (plan == null || plan.probe.range != null || plan.build.p.constant == plan.probe.p.constant) {
 			return null;
 		}
-		outputRows = alignedOutputRows(join, row, outputRows);
+		boolean provenEmpty = outputBounds(plan, row).high() == 0D;
+		outputRows = provenEmpty ? 0D : alignedOutputRows(join, row, outputRows);
 		boolean subjectFresh = plan.probe.s.hasSlot() && !plan.probe.s.isConstant();
 		boolean objectFresh = plan.probe.o.hasSlot() && !plan.probe.o.isConstant();
 		boolean adjacencyRoot = subjectFresh && objectFresh;
@@ -221,6 +229,9 @@ final class LmdbNativeKernelHashCostQuote {
 		LmdbNativeCostVector producer = probeWork.plus(emission);
 		LmdbNativeCostVector startup = LmdbNativeCostVector.point(Feature.OPEN, 1D)
 				.plus(LmdbNativeCostVector.point(Feature.WORKER_START, workers));
+		if (provenEmpty) {
+			return emptyOutputQuote(startup, build.plus(producer));
+		}
 		if (!(outputRows > 0D) || !Double.isFinite(outputRows)) {
 			return new LmdbNativeCostQuote(startup, build.plus(producer)
 					.plus(LmdbNativeCostVector.bounds(Feature.OUTPUT_MATERIALIZATION, 0D, 0D,
@@ -244,6 +255,22 @@ final class LmdbNativeKernelHashCostQuote {
 		// because ceil(output/windows) is slightly larger than the average output per window.
 		return new LmdbNativeCostQuote(startup, outputMaterialization(plan, row, outputRows), outputRows, false, false,
 				builds.withIndependentPhase(probes));
+	}
+
+	/** An exact empty result still pays physical inputs, but can never allocate a consumer BindingSet. */
+	private static LmdbNativeCostQuote emptyOutputQuote(LmdbNativeCostVector startup, LmdbNativeCostVector producer) {
+		return new LmdbNativeCostQuote(withoutOutputMaterialization(startup), withoutOutputMaterialization(producer),
+				0D, false, false).withProvenEmptyOutput();
+	}
+
+	private static LmdbNativeCostVector withoutOutputMaterialization(LmdbNativeCostVector work) {
+		var result = LmdbNativeCostVector.builder();
+		for (Feature feature : Feature.values()) {
+			if (feature != Feature.OUTPUT_MATERIALIZATION) {
+				result.add(feature, work.low(feature), work.expected(feature), work.high(feature));
+			}
+		}
+		return result.build();
 	}
 
 	private static LmdbNativeCostVector filterVector(MultiJoinPlan input,
@@ -340,6 +367,9 @@ final class LmdbNativeKernelHashCostQuote {
 	/** HashProbe visits matching payloads independently of the key lookup that found their chain. */
 	private static LmdbNativeCostVector matchVector(LmdbNativeHashJoin.KernelHashPlan plan, RowState row,
 			Feature rowFeature, double outputRows) {
+		if (outputBounds(plan, row).high() == 0D) {
+			return LmdbNativeCostVector.zero();
+		}
 		return outputRows > 0D && Double.isFinite(outputRows)
 				? rowOccurrences(rowFeature, outputRows, outputBounds(plan, row))
 				: LmdbNativeCostVector.bounds(rowFeature, 0D, 0D, LmdbNativeCostQuote.UNBOUNDED_COUNT);

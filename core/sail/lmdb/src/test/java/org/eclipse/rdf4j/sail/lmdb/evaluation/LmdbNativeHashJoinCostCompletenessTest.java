@@ -362,6 +362,38 @@ class LmdbNativeHashJoinCostCompletenessTest {
 	}
 
 	@Test
+	void anExactlyEmptyPredicatePreservesTheKernelOutputProof() {
+		Fixture fixture = fixture(100D, 1_000D, false);
+		fixture.source.emptyPredicate = LEFT;
+		assertThat(fixture.left.rowBounds(fixture.row, 0L)).isEqualTo(LmdbNativeWork.RowBounds.ZERO);
+		var plan = new LmdbNativeHashJoin.KernelHashPlan(fixture.right, fixture.left, new int[] { 0 },
+				1_000_000, 100D);
+		for (double estimate : new double[] { 0D, 100D, Double.NaN }) {
+			var quote = LmdbNativeKernelHashCostQuote.quote(fixture.join, plan, fixture.row, Feature.GENERATED_ROW,
+					estimate, 8);
+			assertThat(quote).isNotNull();
+			assertThat(quote.outputRows()).isZero();
+			assertThat(quote.outputProvenEmpty()).as("a captured exact predicate count is stronger than a sample").isTrue();
+			assertThat(quote.total().high(Feature.OUTPUT_MATERIALIZATION)).isZero();
+			assertThat(quote.forSlice(1D).high(Feature.OUTPUT_MATERIALIZATION)).isZero();
+			assertThat(quote.total().expected(Feature.HASH_PROBE))
+					.as("an empty result does not erase the executor's independent probe sweep")
+					.isEqualTo(1_000D);
+		}
+	}
+
+	@Test
+	void anExactlyEmptyPredicatePreservesTheOrdinaryKernelOutputProof() {
+		Fixture fixture = fixture(100D, 1_000D, false);
+		fixture.source.emptyPredicate = LEFT;
+		var quote = LmdbNativeKernelHashCostQuote.chainQuote(fixture.join, fixture.row, Feature.GENERATED_ROW, 0D, 8);
+		assertThat(quote.outputRows()).isZero();
+		assertThat(quote.outputProvenEmpty()).isTrue();
+		assertThat(quote.total().high(Feature.OUTPUT_MATERIALIZATION)).isZero();
+		assertThat(quote.forSlice(1D).high(Feature.OUTPUT_MATERIALIZATION)).isZero();
+	}
+
+	@Test
 	void anExactKeyDomainCorrectsAnExternallySuppliedKernelBuildEstimate() {
 		Fixture fixture = fixture(2D, 100D, false);
 		fixture.source.leftExactDomain = 10L;
