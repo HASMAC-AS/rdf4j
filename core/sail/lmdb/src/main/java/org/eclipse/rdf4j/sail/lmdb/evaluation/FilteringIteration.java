@@ -1916,17 +1916,30 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		}
 		LmdbNativeLeapfrogJoin.Shape leapfrog = LmdbNativeLeapfrogJoin.shape(arg, row.boundMask());
 		if (leapfrog != null) {
-			// priced level by level as the cursor searches (frontiers per distinct prefix, galloping merges); the
-			// set-at-a-time form stays the ceiling when a frontier size is unknown
+			// Preserve complete-frontier preparation under LIMIT, then price the ordinary root consumer.
 			LmdbNativeLeapfrogQuote.Quote quote = LmdbNativeLeapfrogQuote.quote(leapfrog, row, row.boundMask());
-			LmdbNativeCostQuote costQuote = quote != null
-					? LmdbNativeCostQuote.streaming(quote.vector(), estimatedRows(row))
-					: LmdbNativeCostQuote.streaming(LmdbNativeCostVectors.setAtATime(arg, row, row.boundMask(),
-							LmdbNativeCostVector.Feature.INTERPRETED_ROW), estimatedRows(row));
+			double rows = quote == null ? estimatedRows(row) : quote.rows();
+			LmdbNativeWork.RowBounds bounds = quote == null
+					? LmdbNativeCostVectors.rowBounds(arg, row, row.boundMask())
+					: quote.bounds();
+			LmdbNativeCostQuote producer = quote != null ? quote.rowQuote()
+					: new LmdbNativeCostQuote(LmdbNativeCostVector.zero(), LmdbNativeCostVector.zero(), rows,
+							false, false, new LmdbNativeCostQuote.ChunkedWork(
+									// Unknown frontiers provide no mapping from a requested row to input preparation.
+									LmdbNativeCostVectors.setAtATime(arg, row, row.boundMask(),
+											LmdbNativeCostVector.Feature.INTERPRETED_ROW),
+									1D, 1));
+			if (bounds.high() == 0D) {
+				producer = producer.withProvenEmptyOutput();
+			}
+			LmdbNativeCostQuote costQuote = unorderedRootConsumerQuote(
+					producer.withInputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask())),
+					quote == null ? rows : quote.physicalRows(),
+					multiJoin == null ? new SlotPlan[] { arg } : multiJoin.derivedPlan(row).order,
+					row, 1, bounds.high());
 			arbiter.offer(() -> inputProposal(
 					() -> acceptWcoj(row, LmdbNativeLeapfrogJoin.tryOpen(arg, row), multiJoin),
-					LmdbNativeAttemptMetrics.PATH_WCOJ, LmdbNativeWork.UNKNOWN,
-					estimatedRows(row)).withCostQuote(costQuote));
+					LmdbNativeAttemptMetrics.PATH_WCOJ, LmdbNativeWork.UNKNOWN, rows).withCostQuote(costQuote));
 		}
 		// Automatic packed rows are priced only for direct MultiJoinPlan inputs. A composed factor tree remains
 		// available
@@ -2250,7 +2263,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			return wrapped;
 		}
 		if (quote != null && ordinaryBatch && distinct) {
-			quote = unorderedRootConsumerQuote(quote, quote.outputRows(), input instanceof MultiJoinPlan join ? join.derivedPlan(row).order : new SlotPlan[] { input }, row,
+			quote = unorderedRootConsumerQuote(quote, quote.outputRows(),
+					input instanceof MultiJoinPlan join ? join.derivedPlan(row).order : new SlotPlan[] { input }, row,
 					capacity, LmdbNativeCostVectors.rowBounds(input, row, row.boundMask()).high());
 		} else if (quote != null && ordinaryBatch && orderSlots.length == 0) {
 			// Native IDs are materialized at this root, after the chosen join's physical work.
@@ -2258,7 +2272,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 					LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION, quote.outputRows(),
 					LmdbNativeCostVectors.rowBounds(input, row, row.boundMask()));
 			quote = new LmdbNativeCostQuote(quote.startup(), quote.streaming().plus(materialization),
-					quote.outputRows(), quote.ordered(), quote.distinct(), quote.chunked(), quote.inputSpread(), quote.outputProvenEmpty());
+					quote.outputRows(), quote.ordered(), quote.distinct(), quote.chunked(), quote.inputSpread(),
+					quote.outputProvenEmpty());
 		}
 		return wrapped.withOptionalCostQuote(quote);
 	}

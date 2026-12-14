@@ -145,7 +145,31 @@ class LmdbNativeLeapfrogCostCompletenessTest {
 		}
 	}
 
+	@Test
+	void firstRowDemandPaysTheCompleteInitialFrontier() throws Exception {
+		RowState row = row(statistics(ENTRIES, 3D, 3_000L));
+		try {
+			LmdbNativeCostQuote quote = rootQuote(row, false, 1L);
+			assertThat(quote.forSlice(1D).expected(Feature.SCANNED_ROW))
+					.as("the two first-level key domains are materialized and intersected before the first result")
+					.isGreaterThanOrEqualTo(6_000D);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
 
+	@Test
+	void aDistinctRootPaysForItsTrackerOnLeapfrogRows() throws Exception {
+		RowState row = row(statistics(ENTRIES, 3D, 3_000L));
+		try {
+			LmdbNativeCostQuote quote = rootQuote(row, true, -1L);
+			assertThat(quote.total().expected(Feature.DISTINCT_UPDATE))
+					.as("the root accepts WCOJ as ordinary rows and still owns DISTINCT")
+					.isGreaterThan(0D);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
 
 	private static LmdbNativeCostQuote rootQuote(RowState row, boolean distinct, long limit) throws Exception {
 		MultiJoinPlan input = new MultiJoinPlan(triangle(ENTRIES, 9_000D), new MaskedFilter[0]);
