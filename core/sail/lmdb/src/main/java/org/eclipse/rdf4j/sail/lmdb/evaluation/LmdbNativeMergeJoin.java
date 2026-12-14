@@ -83,14 +83,13 @@ final class LmdbNativeMergeJoin {
 			reject(row, "key-order-unavailable");
 			return List.of();
 		}
-		double outputRows = LmdbNativeJoinCardinality.expectedRows(admission.left, admission.right, row,
-				row.boundMask());
+		double outputRows = LmdbNativeJoinCardinality.expectedRows(admission.left, admission.right, row, row.boundMask());
 		List<LmdbNativeStrategyProposal<BatchCursor>> proposals = new ArrayList<>(alternatives.size());
 		for (Candidate candidate : alternatives) {
 			LmdbNativeCostQuote quote = costQuote(plan, candidate, row, capacity, outputRows);
 			proposals.add(new LmdbNativeStrategyProposal<>(() -> candidate.open(plan, row), work(quote.total()),
 					work(quote.startup()), outputRows, candidate.tag(), () -> {
-					}).withCostQuote(quote));
+				}).withCostQuote(quote));
 		}
 		return proposals;
 	}
@@ -132,14 +131,14 @@ final class LmdbNativeMergeJoin {
 		long mask = row.boundMask();
 		PatternPlan left = candidate.left.plan;
 		PatternPlan right = candidate.right.plan;
-		double leftRows = LmdbNativeCostVectors.rows(left, row, mask);
-		double rightRows = LmdbNativeCostVectors.rows(right, row, mask);
+		double leftRows = LmdbNativeJoinInputCost.expectedRows(left, row, mask);
+		double rightRows = LmdbNativeJoinInputCost.expectedRows(right, row, mask);
 		LmdbNativeWork.RowBounds leftBounds = LmdbNativeCostVectors.rowBounds(left, row, mask);
 		LmdbNativeWork.RowBounds rightBounds = LmdbNativeCostVectors.rowBounds(right, row, mask);
 		LmdbNativeWork.RowBounds outputBounds = new LmdbNativeWork.RowBounds(0D,
 				LmdbNativeCostVectors.productBounds(leftBounds, rightBounds).high());
-		LmdbNativeCostVector leftWork = LmdbNativeCostVectors.plan(left, row, mask, Feature.BATCH_ROW);
-		LmdbNativeCostVector rightWork = LmdbNativeCostVectors.plan(right, row, mask, Feature.BATCH_ROW);
+		LmdbNativeCostVector leftWork = inputWork(left, row, mask, leftRows);
+		LmdbNativeCostVector rightWork = inputWork(right, row, mask, rightRows);
 		if (outputBounds.high() == 0D) {
 			// Both raw cursors are constructed before ensurePending reads left, then right. A single LMDB
 			// input is lazy; a composite ordered input primes one physical head per source at construction.
@@ -147,8 +146,7 @@ final class LmdbNativeMergeJoin {
 					? leftWork.plus(constructorWork(right, rightWork, rightRows))
 					: inputPrefix(leftWork, leftRows, sourceHeads(left), 1D).plus(rightWork);
 			return new LmdbNativeCostQuote(emptyWork, LmdbNativeCostVector.zero(), 0D, false, false)
-					.withInputSpread(LmdbNativeCostVectors.rowSpread(plan, row, mask))
-					.withProvenEmptyOutput();
+					.withInputSpread(LmdbNativeCostVectors.rowSpread(plan, row, mask)).withProvenEmptyOutput();
 		}
 		// A first result expects both inputs to be positioned, but LMDB positions lazily in next(). An empty
 		// first input can avoid the second seek; separate that expectation from the mandatory lower bound.
@@ -171,8 +169,8 @@ final class LmdbNativeMergeJoin {
 		leftWork = leftHeads.remaining();
 		rightWork = rightHeads.remaining();
 
-		double leftRun = LmdbNativeCostVectors.rows(left, row, mask | candidate.keyMask);
-		double rightRun = LmdbNativeCostVectors.rows(right, row, mask | candidate.keyMask);
+		double leftRun = LmdbNativeJoinInputCost.expectedRows(left, row, mask | candidate.keyMask);
+		double rightRun = LmdbNativeJoinInputCost.expectedRows(right, row, mask | candidate.keyMask);
 		int limit = Math.max(1, candidate.maxRunRows);
 		LmdbNativeCostVector output = LmdbNativeCostVectors.boundedRows(Feature.BATCH_ROW,
 				LmdbNativeCostVectors.expectedRows(outputRows, outputBounds, row), outputBounds)
@@ -214,6 +212,11 @@ final class LmdbNativeMergeJoin {
 		return quote;
 	}
 
+	private static LmdbNativeCostVector inputWork(PatternPlan pattern, RowState row, long mask, double rows) {
+		return LmdbNativeJoinInputCost.patternWork(pattern, row, mask,
+				LmdbNativeCostVectors.plan(pattern, row, mask, Feature.BATCH_ROW), Feature.BATCH_ROW, rows);
+	}
+
 	private static double sourceHeads(PatternPlan pattern) {
 		return pattern.accessProfile == null ? Double.NaN : Math.max(1, pattern.accessProfile.sources());
 	}
@@ -227,8 +230,7 @@ final class LmdbNativeMergeJoin {
 	private static LmdbNativeCostVector inputPrefix(LmdbNativeCostVector work, double rows, double heads,
 			double copiedRows) {
 		double fraction = rows > 0D && Double.isFinite(rows) && Double.isFinite(heads)
-				? Math.min(1D, heads / rows)
-				: 1D;
+				? Math.min(1D, heads / rows) : 1D;
 		LmdbNativeCostVector.Builder prefix = LmdbNativeCostVector.builder();
 		for (Feature feature : Feature.values()) {
 			double expected = work.expected(feature) * fraction;
@@ -314,7 +316,7 @@ final class LmdbNativeMergeJoin {
 		// The first left row uses the already-open right stream; every further row in an oversized run opens
 		// the whole right key again. These are physical scans and seeks, in addition to output copying.
 		return LmdbNativeCostVectors.repeated(
-				LmdbNativeCostVectors.plan(candidate.right.plan, row, mask | candidate.keyMask, Feature.BATCH_ROW),
+				inputWork(candidate.right.plan, row, mask | candidate.keyMask, rightRun),
 				repeats, repetitions);
 	}
 
@@ -462,8 +464,7 @@ final class LmdbNativeMergeJoin {
 		List<Candidate> alternatives = new ArrayList<>();
 		List<LmdbNativeCandidate<Candidate>> prices = new ArrayList<>();
 		int bestPrefix = 0;
-		double outputRows = LmdbNativeJoinCardinality.expectedRows(admission.left, admission.right, row,
-				row.boundMask());
+		double outputRows = LmdbNativeJoinCardinality.expectedRows(admission.left, admission.right, row, row.boundMask());
 		int capacity = NativeBatch.rowsForDemand(row.remainingDemand());
 		for (Candidate candidate : candidates(admission, row)) {
 			NativeSlotOrder order = keyTupleOrder(candidate.keySeqSlots, row.boundMask());
