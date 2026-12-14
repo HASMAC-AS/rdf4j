@@ -175,7 +175,7 @@ class LmdbNativeMergeJoinTest {
 		// both cursors walk the same adjacent key runs: the lag never reaches the seek threshold
 		assertThat(LmdbNativeMergeJoin.SEEKS.get()).isZero();
 		assertThat(LmdbNativeMergeJoin.RUN_RESCANS.get()).isZero();
-		// merge pre-empts the hash join when both are eligible
+		// Hash is disabled so the counters describe the selected merge producer.
 		assertThat(LmdbNativeHashJoin.BUILDS.get()).isZero();
 	}
 
@@ -205,7 +205,9 @@ class LmdbNativeMergeJoinTest {
 		// runs are 10 rows per key: a cap of 4 forces the stream-tail + probe-rescan path
 		System.setProperty(LmdbNativeMergeJoin.MAX_RUN_ROWS_PROPERTY, "4");
 
-		assertThat(rows(MANY_TO_MANY_QUERY)).isEqualTo(generic).hasSize(2000);
+		// Rescanning is now priced, so an unforced bound-probe plan can legitimately be cheaper. Pin the
+		// physical orientation whose overflow implementation this test exercises (?key occupies slot 1).
+		assertThat(rows(MANY_TO_MANY_QUERY, "batch(merge,left=0,key=1)")).isEqualTo(generic).hasSize(2000);
 		assertThat(LmdbNativeMergeJoin.JOINS.get()).isOne();
 		assertThat(LmdbNativeMergeJoin.RUN_RESCANS.get()).isPositive();
 	}
@@ -218,7 +220,9 @@ class LmdbNativeMergeJoinTest {
 			List<String> generic = genericRows(query);
 			resetCounters();
 
-			assertThat(rows(query)).as(condition).isEqualTo(generic);
+			// The range case tests merge's post-join filter; its complete cost may rank another producer first.
+			String forced = "?v > 10".equals(condition) ? "batch(merge,left=0,key=0)" : null;
+			assertThat(rows(query, forced)).as(condition).isEqualTo(generic);
 			if ("?v > 10".equals(condition)) {
 				assertThat(LmdbNativeMergeJoin.JOINS.get()).as(condition).isOne();
 				assertThat(LmdbNativeMergeJoin.BATCHES.get()).as(condition).isPositive();
