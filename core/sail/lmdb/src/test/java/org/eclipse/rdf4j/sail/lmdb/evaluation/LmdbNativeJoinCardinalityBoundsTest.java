@@ -37,6 +37,7 @@ class LmdbNativeJoinCardinalityBoundsTest {
 			PatternPlan pattern = pattern(source, ContextConstraint.UNRESTRICTED, Term.unbound(), false);
 			assertThat(pattern.rowBounds(row, 0L)).isEqualTo(new LmdbNativeWork.RowBounds(7D, 7D));
 			assertThat(pattern.estimateForBoundMask(0L, source)).isEqualTo(7D);
+			assertThat(pattern.estimate(row)).isEqualTo(7D);
 			verify(source, never()).statements(anyLong(), anyLong(), anyLong(), anyLong());
 		} finally {
 			row.memoryScope.close();
@@ -79,6 +80,7 @@ class LmdbNativeJoinCardinalityBoundsTest {
 			PatternPlan pattern = pattern(source, ContextConstraint.UNRESTRICTED, Term.unbound(), true);
 			assertThat(pattern.rowBounds(row, 0L)).isEqualTo(LmdbNativeWork.RowBounds.ZERO);
 			assertThat(pattern.estimateForBoundMask(0L, source)).isZero();
+			assertThat(pattern.estimate(row)).isZero();
 		} finally {
 			row.memoryScope.close();
 		}
