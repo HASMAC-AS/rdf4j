@@ -66,7 +66,7 @@ final class LmdbNativeAccessFacts {
 	 */
 	record Quote(int physicalMask, int prefixMask, int residualFields, double outputRows, double scannedRows,
 			LmdbNativeWork lmdb, LmdbNativeWork adjacency, double sourceRowsHigh, double adjacencyDirectoryHigh,
-			boolean lmdbSort) {
+			boolean lmdbSort, double adjacencySortExpected, double adjacencySortHigh) {
 
 		Quote {
 			Objects.requireNonNull(lmdb, "lmdb");
@@ -77,13 +77,13 @@ final class LmdbNativeAccessFacts {
 				LmdbNativeWork lmdb, LmdbNativeWork adjacency) {
 			this(physicalMask, prefixMask, residualFields, outputRows, scannedRows, lmdb, adjacency,
 					Math.max(LmdbNativeCostQuote.UNBOUNDED_COUNT, Math.max(outputRows, scannedRows)),
-					LmdbNativeCostQuote.UNBOUNDED_COUNT, false);
+					LmdbNativeCostQuote.UNBOUNDED_COUNT, false, 0D, 0D);
 		}
 
 		/** The same pinned-source bounds on a forced LMDB access, including an adjacency binding retry. */
 		Quote withoutAdjacency() {
 			return new Quote(physicalMask, prefixMask, residualFields, outputRows, scannedRows, lmdb, null,
-					sourceRowsHigh, adjacencyDirectoryHigh, lmdbSort);
+					sourceRowsHigh, adjacencyDirectoryHigh, lmdbSort, 0D, 0D);
 		}
 
 		/** The source that gives the lower bound of {@link #combined()}. */
@@ -124,11 +124,15 @@ final class LmdbNativeAccessFacts {
 			double seeks = (double) sources * scans;
 			if (selectedSource() == Source.ADJACENCY) {
 				double rows = Math.max(0D, outputRows);
-				double directory = Math.max(0D, adjacency.high() - rows);
+				// The scalar access estimate already includes a 25% uncertainty margin on sorting.
+				// Move that work out of the directory scan feature rather than counting it twice.
+				double directory = Math.max(0D, adjacency.high() - rows - 1.25D * adjacencySortExpected);
 				builder.add(LmdbNativeCostVector.Feature.INDEX_SEEK, seeks)
 						.add(LmdbNativeCostVector.Feature.DECODED_ROW, 0D, rows, Math.max(rows, sourceRowsHigh))
 						.add(LmdbNativeCostVector.Feature.SCANNED_ROW, 0D, directory / 2D,
-								Math.max(directory, adjacencyDirectoryHigh));
+								Math.max(directory, adjacencyDirectoryHigh))
+						.add(LmdbNativeCostVector.Feature.SORT_N_LOG2_N, 0D, adjacencySortExpected,
+								Math.max(adjacencySortExpected, adjacencySortHigh));
 				return builder.build();
 			}
 			boolean sweep = prefixMask <= 0;
@@ -226,9 +230,12 @@ final class LmdbNativeAccessFacts {
 		// pinned source population instead: neither a sampled match count nor a mean fanout is an upper bound.
 		LmdbNativeWork adjacency = adjacency(mask, rows, scans);
 		LmdbNativeWork adjacencyCeiling = adjacency == null ? null : adjacency(mask, entries, scans);
-		double directoryHigh = adjacencyCeiling == null ? 0D : Math.max(0D, adjacencyCeiling.high() - entries);
+		double adjacencySortExpected = adjacency == null ? 0D : adjacencySortWork(rows);
+		double adjacencySortHigh = adjacency == null ? 0D : adjacencySortWork(entries);
+		double directoryHigh = adjacencyCeiling == null ? 0D
+				: Math.max(0D, adjacencyCeiling.high() - entries - 1.25D * adjacencySortHigh);
 		return new Quote(mask, prefix, residualFields, rows, scanned, lmdb, adjacency, entries, directoryHigh,
-				prefix < 0 && pattern.statementOrder != null);
+				prefix < 0 && pattern.statementOrder != null, adjacencySortExpected, adjacencySortHigh);
 	}
 
 	/**
@@ -278,17 +285,22 @@ final class LmdbNativeAccessFacts {
 			if (!predicateBound && domain > 1D) {
 				work += domain * (Math.log(domain) / Math.log(2D));
 			}
-		} else if (order == StatementOrder.C) {
-			work += rows * (Math.log(Math.max(2D, rows)) / Math.log(2D));
 		}
+		work += adjacencySortWork(rows);
 		if (pattern.range != null) {
-			// a key range over adjacency rows is answered by a spill sort of the candidate rows
-			work += rows + rows * (Math.log(Math.max(2D, rows)) / Math.log(2D));
+			// A key range also filters the sorted candidates.
+			work += rows;
 		}
 		if ((mask & CONTEXT) != 0) {
 			work += rows * 0.125D;
 		}
 		return LmdbNativeWork.between(work * 0.75D, work * 1.25D);
+	}
+
+	/** The actual context-order and key-range spill sorts, distinct from predicate directory work. */
+	private double adjacencySortWork(double rows) {
+		int sorts = (pattern.statementOrder == StatementOrder.C ? 1 : 0) + (pattern.range == null ? 0 : 1);
+		return sorts * rows * (Math.log(Math.max(2D, rows)) / Math.log(2D));
 	}
 
 	private int constantMask() {

@@ -224,6 +224,18 @@ class LmdbNativeAccessFactsTest {
 		}
 	}
 
+	@Test
+	void adjacencyContextOrderingQuotesSpillSortAsSortWork() throws IOException {
+		try (Fixture fixture = Fixture.open(directory.resolve("adjacency-context-order"), "spoc", true)) {
+			var quote = LmdbNativeAccessFacts.forPattern(fixture.pattern(StatementOrder.C), fixture.source).quote(0);
+			assertThat(quote.selectedSource()).isEqualTo(LmdbNativeAccessFacts.Source.ADJACENCY);
+			LmdbNativeCostVector vector = quote.vector(1, 1);
+			assertThat(vector.expected(LmdbNativeCostVector.Feature.SORT_N_LOG2_N)).isPositive();
+			assertThat(vector.high(LmdbNativeCostVector.Feature.SORT_N_LOG2_N))
+					.isGreaterThanOrEqualTo(vector.expected(LmdbNativeCostVector.Feature.SORT_N_LOG2_N));
+		}
+	}
+
 	/** A small store with a fan-in of {@link #SUBJECTS}/{@link #OBJECTS} subjects per object on one predicate. */
 	private static final class Fixture implements AutoCloseable {
 		private final SailRepository repository;
