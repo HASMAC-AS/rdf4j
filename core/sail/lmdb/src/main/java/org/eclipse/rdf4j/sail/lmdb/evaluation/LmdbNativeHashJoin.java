@@ -229,7 +229,9 @@ final class LmdbNativeHashJoin {
 	}
 
 	static LmdbNativeStrategyProposal<BatchCursor> propose(MultiJoinPlan plan, RowState row, int capacity) {
-		Candidate candidate = tryPlan(plan, row);
+		// A proposal is compared against the actual cursor/kernel quotes by the selector. Do not
+		// discard it first using the legacy leftRows * SEEK heuristic for directly opened cursors.
+		Candidate candidate = tryPlan(plan, row, false);
 		if (candidate == null) {
 			return null;
 		}
@@ -302,6 +304,10 @@ final class LmdbNativeHashJoin {
 	}
 
 	private static Candidate tryPlan(MultiJoinPlan plan, RowState row) {
+		return tryPlan(plan, row, true);
+	}
+
+	private static Candidate tryPlan(MultiJoinPlan plan, RowState row, boolean directOpen) {
 		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"))) {
 			return reject(row, "disabled");
 		}
@@ -350,7 +356,7 @@ final class LmdbNativeHashJoin {
 		}
 		double indexNestedLoopCost = leftRows * RuntimeBuildAdmission.SEEK_WORK_UNITS;
 		double hashCost = LmdbNativeWork.batchCost(leftRows, rightRows);
-		if (!Double.isFinite(hashCost) || !(hashCost < indexNestedLoopCost)) {
+		if (!Double.isFinite(hashCost) || directOpen && !(hashCost < indexNestedLoopCost)) {
 			return reject(row, "higher-cost");
 		}
 		return new Candidate(probe, build, slotsOf(keyMask),

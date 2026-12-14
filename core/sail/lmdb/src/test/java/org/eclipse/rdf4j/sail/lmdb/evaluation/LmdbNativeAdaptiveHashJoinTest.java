@@ -61,6 +61,19 @@ class LmdbNativeAdaptiveHashJoinTest {
 	}
 
 	@Test
+	void aPricedProposalIsNotDiscardedByTheLegacyDirectOpenHeuristic() {
+		Fixture fixture = fixture(3D, 20_000D);
+
+		assertThat(LmdbNativeHashJoin.tryOpen(fixture.plan, fixture.row, 2)).isNull();
+		try (var proposal = LmdbNativeHashJoin.propose(fixture.plan, fixture.row, 2)) {
+			assertThat(proposal).isNotNull();
+			assertThat(proposal.costQuote().startup().expected(LmdbNativeCostVector.Feature.HASH_BUILD_ROW))
+					.isEqualTo(3D);
+		}
+		assertThat(fixture.source.openedPredicates).isEmpty();
+	}
+
+	@Test
 	void buildPayloadDoesNotDuplicateSharedKeySlots() {
 		Fixture fixture = fixture(20_000D, 3D);
 		HashJoinBatchCursor cursor = new HashJoinBatchCursor(fixture.plan, fixture.left, fixture.right, fixture.row,
