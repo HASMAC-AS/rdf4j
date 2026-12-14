@@ -841,6 +841,7 @@ final class LmdbNativeCostVectors {
 		}
 		LmdbNativeCostVector total = filterWork;
 		LmdbNativeWork.RowBounds prefixBounds = LmdbNativeWork.RowBounds.ONE;
+		boolean pipelinePrefix = factorizedPrefixPipeline(physical, row);
 		for (int i = 0; i < prefixLength; i++) {
 			LmdbNativeFanOutFacts.Depth depth = facts.depth(i);
 			LmdbNativeWork.RowBounds childBounds = rowBounds(order[i], row, depth.maskBefore());
@@ -857,8 +858,19 @@ final class LmdbNativeCostVectors {
 				access = plan(order[i], row, depth.maskBefore(), Feature.BATCH_ROW);
 			}
 			// Prefix samples determine expectations; every consumer retains the same complete-open bounds.
-			total = total.plus(repeated(withAccessHigh(access, childBounds.high(), true, true),
-					depth.prefixRows(), prefixBounds));
+			if (i > 0 && physical != null && physical.keysOnlyRoot == null
+					&& (pipelinePrefix || physical.prefixDepths != null)) {
+				total = total.plus(factorizedPrefixStage((PatternPlan) order[0], depth, row, prefixBounds,
+						childBounds, pipelinePrefix));
+			} else {
+				total = total.plus(repeated(withAccessHigh(access, childBounds.high(), true, true),
+						depth.prefixRows(), prefixBounds));
+				if (i > 0 && pipelinePrefix && physical.keysOnlyRoot != null) {
+					// A declined key-domain root uses the full prefix ladder, including its adaptive stages.
+					total = total.plus(upperScaled(factorizedPrefixStage((PatternPlan) order[0], depth, row,
+							prefixBounds, childBounds, true), 1D));
+				}
+			}
 			prefixBounds = productBounds(prefixBounds, childBounds);
 			if (physical != null) {
 				for (int f = 0; f < physical.plan.filters.length; f++) {
@@ -996,6 +1008,85 @@ final class LmdbNativeCostVectors {
 					new LmdbNativeWork.RowBounds(0D, consumerHigh)));
 		}
 		return new FactorizedRowsProfile(total, emitted, existsOpens, consumerHigh);
+	}
+
+	private static boolean factorizedPrefixPipeline(LmdbNativeFactorizedRows physical, RowState row) {
+		if (physical == null || row.source == null
+				|| !LmdbNativeChunkPipeline.enabled()) {
+			return false;
+		}
+		for (int i = 0; i < physical.flatCount; i++) {
+			if (!(physical.derived.order[i] instanceof PatternPlan)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/** Raw prefix scans can be memo hits while every replayed row still flows through the batch stage. */
+	private static LmdbNativeCostVector factorizedPrefixStage(PatternPlan root,
+			LmdbNativeFanOutFacts.Depth depth, RowState row, LmdbNativeWork.RowBounds inputs,
+			LmdbNativeWork.RowBounds childRows, boolean pipeline) {
+		PatternPlan child = (PatternPlan) depth.child();
+		LmdbNativeCostVector raw = withAccessHigh(pattern(child, row, depth.maskBefore()), childRows.high(),
+				true, false);
+		LmdbNativeWork.RowBounds visits = new LmdbNativeWork.RowBounds(0D, inputs.high());
+		LmdbNativeCostVector emitted = boundedRows(Feature.BATCH_ROW,
+				multiply(depth.prefixRows(), depth.rowsPerKey()), productBounds(visits, childRows));
+		LmdbNativeChunkPipeline.MergePlan merge = pipeline
+				? LmdbNativeChunkPipeline.tryPlanMerge(root, child, depth.maskBefore(), row) : null;
+		if (merge != null) {
+			// The aligned walk may be followed by ordinary probes for an overflowed duplicate run.
+			// Retain the probe expectation until an ordered-key density statistic can price its skips.
+			LmdbNativeCostVector sweep = pattern(merge.sweepPlan, row, depth.maskBefore() & ~merge.keyMask);
+			return repeated(raw, depth.prefixRows(), visits).plus(emitted)
+					.plus(upperScaled(sweep, inputs.high() > 0D ? 1D : 0D));
+		}
+		double keys = Double.isFinite(depth.distinctKeys()) ? Math.min(depth.prefixRows(), depth.distinctKeys())
+				: depth.prefixRows();
+		double probes = Math.min(depth.prefixRows(), multiply(keys, 2D));
+		LmdbNativeAccessFacts access = LmdbNativeAccessFacts.forPattern(child, row.source);
+		boolean cacheBacked = access != null && access.quote(child.physicalMask(depth.maskBefore()))
+				.selectedSource() == LmdbNativeAccessFacts.Source.ADJACENCY;
+		if (pipeline) {
+			if (depth.rowsPerKey() > LmdbNativeChunkPipeline.MAX_REPLAY_MATCHES || cacheBacked) {
+				probes = depth.prefixRows();
+			} else if (depth.keySlots() == 0) {
+				// An empty key is always the previous key, so the completed first run immediately replays.
+				probes = Math.min(1D, depth.prefixRows());
+			}
+		} else if (!enumPromotionFits(depth.rowsPerKey(), 4)) {
+			// The legacy prefix memo retains raw quads, including its temporary collection capacity.
+			probes = depth.prefixRows();
+		}
+		LmdbNativeCostVector speculative = LmdbNativeCostVector.zero();
+		if (pipeline && depth.keySlots() > 0 && !child.hasRepeatedSlot()
+				&& Double.isFinite(child.staticEstimate) && child.staticEstimate > 0D
+				&& inputs.high() >= LmdbNativeChunkPipeline.HASH_BUILD_MIN_PROBES) {
+			long keyMask = child.producedMask() & depth.maskBefore();
+			long sweepMask = depth.maskBefore() & ~keyMask;
+			LmdbNativeWork.RowBounds sweepRows = rowBounds(child, row, sweepMask);
+			double expectedSweepRows = expectedRows(rows(child, row, sweepMask), sweepRows, row);
+			LmdbNativeCostVector sweep = withoutFloor(pattern(child, row, sweepMask))
+					.plus(boundedRows(Feature.HASH_BUILD_ROW, expectedSweepRows,
+							new LmdbNativeWork.RowBounds(0D, sweepRows.high())));
+			// The executor waits for 1,024 paid store probes and enough observed seek/scan work.
+			// Estimated replay hits do not advance that counter; each failed build is attempted only once.
+			double threshold = Math.min(Long.MAX_VALUE, child.staticEstimate);
+			double probeWork = LmdbNativeChunkPipeline.SEEK_COST_KEYS + raw.expected(Feature.SCANNED_ROW);
+			double paid = Math.max(LmdbNativeChunkPipeline.HASH_BUILD_MIN_PROBES, Math.ceil(threshold / probeWork));
+			if (!cacheBacked && probes >= paid) {
+				probes = paid;
+				speculative = sweep;
+			} else {
+				speculative = upperScaled(sweep, 1D);
+			}
+		}
+		// Even a successful sweep can replace only the nominal probes. A refused sweep can coexist with
+		// every ordinary probe, so the upper channel adds both routes rather than taking their maximum.
+		return repeated(raw, probes, visits).plus(emitted)
+				.plus(boundedRows(Feature.HASH_PROBE, depth.prefixRows(), visits))
+				.plus(speculative);
 	}
 
 	/** A predicate may widen the memo key beyond the child pattern's measured join-key domain. */
