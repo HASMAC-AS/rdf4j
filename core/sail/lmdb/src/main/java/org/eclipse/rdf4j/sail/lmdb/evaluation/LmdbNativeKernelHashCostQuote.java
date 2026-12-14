@@ -23,7 +23,7 @@ final class LmdbNativeKernelHashCostQuote {
 
 	static LmdbNativeCostQuote quote(SlotPlan input, RowState row, Feature rowFeature, double outputRows,
 			int fillRows) {
-		if (row.boundMask() != 0L || !(input instanceof MultiJoinPlan join) || join.filters.length != 0
+		if (row.boundMask() != 0L || !(input instanceof MultiJoinPlan join)
 				|| fillRows < 1) {
 			return null;
 		}
@@ -38,7 +38,8 @@ final class LmdbNativeKernelHashCostQuote {
 		}
 		LmdbNativeCostVector build = buildVector(plan, row, rowFeature);
 		boolean usableOutput = outputRows > 0D && Double.isFinite(outputRows);
-		LmdbNativeCostVector producer = probeVector(plan, row, rowFeature, probeRows, outputRows);
+		LmdbNativeCostVector producer = probeVector(plan, row, rowFeature, probeRows, outputRows)
+				.plus(filterVector(join, plan, row, rowFeature));
 
 		// Missing views can retain the hash while scanning either input. A refused reservation or build may still
 		// fall back to the ordinary chain. Retain all ceilings without charging those alternatives as preferred
@@ -63,7 +64,7 @@ final class LmdbNativeKernelHashCostQuote {
 	static LmdbNativeCostQuote parallelQuote(SlotPlan input, RowState row, Feature rowFeature, double outputRows,
 			int workers) {
 		if (workers < 2 || row.source == null || row.boundMask() != 0L
-				|| !(input instanceof MultiJoinPlan join) || join.filters.length != 0) {
+				|| !(input instanceof MultiJoinPlan join)) {
 			return null;
 		}
 		LmdbNativeHashJoin.KernelHashPlan plan = LmdbNativeKernelLowering.preferredRowHashPlan(join, row);
@@ -112,6 +113,7 @@ final class LmdbNativeKernelHashCostQuote {
 					producer.expected(Feature.INDEX_SEEK), producer.high(Feature.INDEX_SEEK)));
 			producer = withoutIndexSeeks(producer);
 		}
+		producer = producer.plus(filterVector(join, plan, row, rowFeature));
 		build = replayBounds(build, windows, buildCeiling).scale(scale);
 		producer = withAlternativeBounds(producer,
 				replayBounds(fallbackVector(join, plan, row, rowFeature), 1D, fallbackCeiling)).scale(scale);
@@ -138,6 +140,23 @@ final class LmdbNativeKernelHashCostQuote {
 		// because ceil(output/windows) is slightly larger than the average output per window.
 		return new LmdbNativeCostQuote(startup, outputMaterialization(plan, row, outputRows), outputRows, false, false,
 				builds.withIndependentPhase(probes));
+	}
+
+	private static LmdbNativeCostVector filterVector(MultiJoinPlan input,
+			LmdbNativeHashJoin.KernelHashPlan plan, RowState row, Feature rowFeature) {
+		LmdbNativeCostVector result = LmdbNativeCostVector.zero();
+		if (input.filters.length == 0) {
+			return result;
+		}
+		long available = row.boundMask() | input.producedMask();
+		long assured = row.boundMask() | SlotPlan.assuredMask(input);
+		double matches = LmdbNativeJoinCardinality.expectedRows((PatternPlan) input.children[0],
+				(PatternPlan) input.children[1], row, row.boundMask());
+		for (MaskedFilter filter : input.filters) {
+			result = result.plus(LmdbNativePlanExecutionProfile.kernelFilter(filter.filter, row, available, assured,
+					matches, outputBounds(plan, row), rowFeature));
+		}
+		return result;
 	}
 
 	private static LmdbNativeCostVector withoutIndexSeeks(LmdbNativeCostVector vector) {
@@ -185,7 +204,9 @@ final class LmdbNativeKernelHashCostQuote {
 
 	private static LmdbNativeWork.RowBounds outputBounds(LmdbNativeHashJoin.KernelHashPlan plan, RowState row) {
 		// Shared slots and sampled fan-out do not prove key uniqueness. Every build row may match every probe row.
-		return plan.build.rowBounds(row, 0L).times(plan.probe.rowBounds(row, 0L));
+		return new LmdbNativeWork.RowBounds(0D, LmdbNativeCostVectors
+				.productBounds(plan.build.rowBounds(row, 0L), plan.probe.rowBounds(row, 0L))
+				.high());
 	}
 
 	private static LmdbNativeCostVector outputMaterialization(LmdbNativeHashJoin.KernelHashPlan plan, RowState row,

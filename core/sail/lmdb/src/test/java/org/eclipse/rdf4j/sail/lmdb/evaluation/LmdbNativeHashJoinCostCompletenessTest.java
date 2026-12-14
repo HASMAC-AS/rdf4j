@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mockStatic;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -108,6 +109,21 @@ class LmdbNativeHashJoinCostCompletenessTest {
 		assertThat(quote.forSlice(1D).expected(Feature.HASH_PROBE))
 				.as("the cursor hashes a whole probe buffer before publishing its first duplicate chain")
 				.isGreaterThanOrEqualTo(8D);
+	}
+
+	@Test
+	void aFilteredKernelRetainsItsPhysicalHashBuildQuote() {
+		Fixture fixture = fixture(100D, 10_000D, false);
+		var join = new MultiJoinPlan(fixture.join.children,
+				new MaskedFilter[] { new MaskedFilter(ignored -> true, fixture.join.producedMask()) });
+		var plan = new LmdbNativeHashJoin.KernelHashPlan(fixture.right, fixture.left, new int[] { 0 },
+				1_000_000, 100D);
+		try (var lowering = mockStatic(LmdbNativeKernelLowering.class)) {
+			lowering.when(() -> LmdbNativeKernelLowering.preferredRowHashPlan(join, fixture.row)).thenReturn(plan);
+			var quote = LmdbNativeKernelHashCostQuote.quote(join, fixture.row, Feature.GENERATED_ROW, 10_000D, 8);
+			assertThat(quote).as("the lowerer accepts filtered joins, so their hash build needs a quote").isNotNull();
+			assertThat(quote.startup().expected(Feature.HASH_BUILD_ROW)).isEqualTo(100D);
+		}
 	}
 
 	private static Fixture fixture(double leftRows, double rightRows, boolean leftGraphPayload) {

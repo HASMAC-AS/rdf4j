@@ -483,6 +483,18 @@ final class LmdbNativePlanExecutionProfile {
 		return LmdbNativeCostVectors.repeated(profile.filter(filter, 1D, available, 0L), expected, bounds);
 	}
 
+	/** A post-join kernel predicate sees the complete tuple and uses the kernel's witness/callback lowering. */
+	static LmdbNativeCostVector kernelFilter(NativeBooleanFilter filter, RowState row, long available, long assured,
+			double rows, LmdbNativeWork.RowBounds bounds, Feature rowFeature) {
+		if (bounds.high() == 0D) {
+			return LmdbNativeCostVector.zero();
+		}
+		LmdbNativePlanExecutionProfile profile = new LmdbNativePlanExecutionProfile(row, Mode.KERNEL);
+		double expected = LmdbNativeCostVectors.expectedRows(rows, bounds, row);
+		return kernelRowFeature(LmdbNativeCostVectors.repeated(profile.filter(filter, 1D, available, assured),
+				expected, bounds), rowFeature);
+	}
+
 	/** The access work an EXISTS witness in {@code filter} does over {@code rows} rows bound by {@code mask}. */
 	private LmdbNativeCostVector witness(NativeBooleanFilter filter, double rows, long mask, long assuredMask) {
 		// One unsupported operand rolls back every provisional witness in the family, including valid siblings.
