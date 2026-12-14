@@ -45,6 +45,16 @@ class LmdbNativeStaticPriorTest {
 	}
 
 	@Test
+	void anUnpartitionableRootWithUnknownCardinalityStillGainsNothing() {
+		for (boolean aggregate : new boolean[] { false, true }) {
+			for (double rows : new double[] { Double.NaN, Double.POSITIVE_INFINITY }) {
+				ParallelShape shape = new ParallelShape(false, rows, aggregate, Double.NaN, Double.NaN);
+				assertThat(LmdbNativeStaticPrior.parallelSpeedup(shape, 8)).isEqualTo(1D);
+			}
+		}
+	}
+
+	@Test
 	void aGlobalAggregateScalesLikeRowsAndMergesNothingWorthMentioning() {
 		// medical q7: the serial kernel chosen at 2.6x regret while the flat 0.5 halved every parallel aggregate
 		ParallelShape shape = new ParallelShape(true, 500_000D, true, 1D, 500_000D);

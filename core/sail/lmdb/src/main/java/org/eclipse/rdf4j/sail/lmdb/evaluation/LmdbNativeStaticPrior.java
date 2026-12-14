@@ -264,13 +264,13 @@ final class LmdbNativeStaticPrior {
 	 * rows; their merge is priced by {@link #parallelMerge}. An unknown shape keeps the flat rule.
 	 */
 	static double parallelSpeedup(ParallelShape shape, int workers) {
-		if (shape == null || Double.isNaN(shape.rootRows())) {
+		if (shape != null && !shape.partitionable()) {
+			return 1D;
+		}
+		if (shape == null || !Double.isFinite(shape.rootRows())) {
 			return measuredParallelSpeedup(shape != null && shape.aggregate()
 					? LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL
 					: LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL, workers);
-		}
-		if (!shape.partitionable()) {
-			return 1D;
 		}
 		double byRows = shape.rootRows() / PARALLEL_ROWS_PER_WORKER_FLOOR;
 		return Math.max(1D, Math.min(0.44D * workers, byRows));
