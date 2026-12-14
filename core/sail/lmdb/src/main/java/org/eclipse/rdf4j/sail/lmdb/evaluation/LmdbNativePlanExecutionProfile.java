@@ -368,13 +368,11 @@ final class LmdbNativePlanExecutionProfile {
 	/** {@code left} once, then {@code right} once per left row (or once with its rows replayed when uncorrelated). */
 	private LmdbNativeCostVector repeated(LmdbNativeCostVector left, SlotPlan leftPlan, SlotPlan right, long mask,
 			long assuredMask) {
-		double leftRows = rows(leftPlan, mask);
-		if (Double.isNaN(leftRows)) {
-			return left.plus(sweep());
-		}
+		LmdbNativeWork.RowBounds bounds = LmdbNativeCostVectors.rowBounds(leftPlan, row, mask);
+		double leftRows = LmdbNativeCostVectors.expectedRows(rows(leftPlan, mask), bounds, row);
 		return left.plus(
 				child(right, mask | leftPlan.producedMask(), assuredAfter(leftPlan, mask, assuredMask), leftRows,
-						LmdbNativeCostVectors.rowBounds(leftPlan, row, mask)));
+						bounds));
 	}
 
 	/** A child entered {@code prefixRows} times: per prefix row, unless it is an island the prefix does not reach. */
@@ -475,8 +473,7 @@ final class LmdbNativePlanExecutionProfile {
 		if (bounds.high() == 0D) {
 			return LmdbNativeCostVector.zero();
 		}
-		double expected = Double.isNaN(rows) ? LmdbNativeCostVectors.perRow(Feature.INTERPRETED_ROW, rows, row)
-				.expected(Feature.INTERPRETED_ROW) : rows;
+		double expected = LmdbNativeCostVectors.expectedRows(rows, bounds, row);
 		return LmdbNativeCostVectors.repeated(profile.filter(filter, 1D, available, 0L), expected, bounds);
 	}
 

@@ -97,11 +97,24 @@ class LmdbNativeCostVectorsTest {
 		LmdbNativeCostVector chain = LmdbNativeCostVectors.chain(children, 2, row, 0L, Feature.BATCH_ROW);
 		LmdbNativeCostVector profile = LmdbNativePlanExecutionProfile.profile(join, row, 0L,
 				LmdbNativePlanExecutionProfile.Mode.BATCH);
-		for (LmdbNativeCostVector work : List.of(chain, profile)) {
+		LmdbNativeCostVector binary = LmdbNativePlanExecutionProfile.profile(new JoinPlan(UNPRICED, suffix),
+				row, 0L, LmdbNativePlanExecutionProfile.Mode.BATCH);
+		for (LmdbNativeCostVector work : List.of(chain, profile, binary)) {
 			assertThat(work.expected(Feature.SCANNED_ROW)).isEqualTo(500D);
 			assertThat(work.expected(Feature.BATCH_ROW)).isEqualTo(1_500D);
 			assertThat(work.high(Feature.BATCH_ROW)).isInfinite();
 		}
+	}
+
+	@Test
+	void unknownScalarInputPopulationRetainsNominalWork() {
+		RowState row = row(1_000L);
+		LmdbNativeCostVector scalar = LmdbNativeCostVector.point(Feature.DECODED_ROW, 2D);
+		LmdbNativeCostVector work = NativeScalarCosts.forInput(scalar, UNPRICED, row, 0L);
+		assertThat(work.expected(Feature.DECODED_ROW)).isEqualTo(1_000D);
+		assertThat(work.high(Feature.DECODED_ROW)).isInfinite();
+		assertThat(LmdbNativeCostVectors.perInputRow(Feature.DECODED_ROW, 2D, UNPRICED, row, 0L))
+				.isEqualTo(work);
 	}
 
 	@Test

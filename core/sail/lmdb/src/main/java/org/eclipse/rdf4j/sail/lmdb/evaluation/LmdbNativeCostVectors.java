@@ -89,10 +89,9 @@ final class LmdbNativeCostVectors {
 	 * it is only the expectation: the interval comes from what a complete open of {@code input} can prove.
 	 */
 	static LmdbNativeCostVector perInputRow(Feature feature, double perRow, SlotPlan input, RowState row, long mask) {
-		double rows = rows(input, row, mask);
-		return Double.isFinite(rows)
-				? repeated(LmdbNativeCostVector.point(feature, perRow), rows, rowBounds(input, row, mask))
-				: perRowProduct(feature, rows, perRow, row);
+		LmdbNativeWork.RowBounds bounds = rowBounds(input, row, mask);
+		return repeated(LmdbNativeCostVector.point(feature, perRow),
+				expectedRows(rows(input, row, mask), bounds, row), bounds);
 	}
 
 	/**

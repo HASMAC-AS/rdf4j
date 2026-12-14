@@ -176,9 +176,9 @@ final class NativeScalarCosts {
 		if (work.isZero()) {
 			return work;
 		}
-		double rows = LmdbNativeCostVectors.rows(input, row, mask);
-		return LmdbNativeCostVectors.repeated(work, Double.isFinite(rows) ? rows : 0D,
-				LmdbNativeCostVectors.rowBounds(input, row, mask));
+		LmdbNativeWork.RowBounds bounds = LmdbNativeCostVectors.rowBounds(input, row, mask);
+		double rows = LmdbNativeCostVectors.expectedRows(LmdbNativeCostVectors.rows(input, row, mask), bounds, row);
+		return LmdbNativeCostVectors.repeated(work, rows, bounds);
 	}
 
 	/**
@@ -266,10 +266,11 @@ final class NativeScalarCosts {
 			for (SlotPlan child : multi.derivedPlan(mask).order) {
 				total = total.plus(LmdbNativeCostVectors.repeated(additionalForPlan(child, row, mask, execution),
 						prefixRows, prefixBounds));
-				double rows = LmdbNativeCostVectors.rows(child, row, mask);
-				prefixRows = Double.isFinite(rows) ? Math.min(Double.MAX_VALUE, prefixRows * rows) : 0D;
-				prefixBounds = LmdbNativeCostVectors.productBounds(prefixBounds,
-						LmdbNativeCostVectors.rowBounds(child, row, mask));
+				LmdbNativeWork.RowBounds childBounds = LmdbNativeCostVectors.rowBounds(child, row, mask);
+				double rows = LmdbNativeCostVectors.expectedRows(LmdbNativeCostVectors.rows(child, row, mask),
+						childBounds, row);
+				prefixRows = Math.min(Double.MAX_VALUE, prefixRows * rows);
+				prefixBounds = LmdbNativeCostVectors.productBounds(prefixBounds, childBounds);
 				mask |= child.producedMask();
 			}
 			return total;
