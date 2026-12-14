@@ -1946,7 +1946,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 							originalExpr));
 		}
 		arbiter.offer(() -> proposeFactorized(row, multiJoin, correlatedEntry, retainedSlots));
-		arbiter.offer(() -> proposeBatch(row, multiJoin, correlatedEntry));
+		arbiter.offerAll(LmdbNativeAttemptMetrics.PATH_BATCH,
+				() -> proposeBatches(row, multiJoin, correlatedEntry));
 		if (!row.encounterOrderRequired) {
 			arbiter.offer(() -> wrapCursorProposal(row, LmdbNativeParallelPipelines.propose(this, row),
 					this::acceptParallel));
@@ -2167,14 +2168,19 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 
 	private LmdbNativeStrategyProposal<NativeUnorderedInput> proposeBatch(RowState row, MultiJoinPlan multiJoin,
 			boolean correlatedEntry) throws IOException {
+		return LmdbNativeJoinProposals.best(proposeBatches(row, multiJoin, correlatedEntry), row);
+	}
+
+	private List<LmdbNativeStrategyProposal<NativeUnorderedInput>> proposeBatches(RowState row,
+			MultiJoinPlan multiJoin, boolean correlatedEntry) throws IOException {
 		if (correlatedEntry) {
 			LmdbNativeAttemptMetrics.recordDecline(originalExpr, LmdbNativeAttemptMetrics.PATH_BATCH,
 					"correlated-entry");
-			return null;
+			return List.of();
 		}
 		if (!NativeBatch.enabled()) {
 			LmdbNativeAttemptMetrics.recordDecline(originalExpr, LmdbNativeAttemptMetrics.PATH_BATCH, "disabled");
-			return null;
+			return List.of();
 		}
 		// Effectful expressions must follow pull demand, including early close and short-circuit consumers.
 		int capacity = replaySafe ? NativeBatch.rowsForDemand(row.remainingDemand()) : 1;
@@ -2182,53 +2188,57 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		if (batchJoin == null && distinct && arg instanceof PatternPlan pattern) {
 			batchJoin = new MultiJoinPlan(new SlotPlan[] { pattern }, new MaskedFilter[0]);
 		}
-		LmdbNativeStrategyProposal<BatchCursor> proposal = batchJoin == null ? null
+		LmdbNativeStrategyProposal<BatchCursor> wildcard = batchJoin == null ? null
 				: LmdbWildcardPredicateBatch.propose(batchJoin,
 						row, capacity, distinct, sourceSlots, orderSlots);
-		if (proposal == null && multiJoin == null) {
+		if (wildcard != null) {
+			return List.of(wrapBatchProposal(wildcard, row, multiJoin, capacity, false));
+		}
+		if (multiJoin == null) {
 			boolean directPatternBatch = arg instanceof PatternPlan pattern && pattern.p.isConstant();
 			LmdbNativeStrategyProposal<NativeUnorderedInput> direct = planProposal(
 					() -> openDirectBatch(row, capacity), LmdbNativeAttemptMetrics.PATH_BATCH, arg,
 					row, LmdbNativeCostVector.Feature.BATCH_ROW, directPatternBatch ? capacity : 1);
-			// Composed wildcard batches can be exposed as scalar cursors. Only this plain fixed-predicate
-			// pattern proves that the consumer filters a complete selected batch before returning its first key.
-			return directPatternBatch ? withOrdinaryRootDistinctTracker(direct, row, capacity) : direct;
+			return List.of(directPatternBatch ? withOrdinaryRootDistinctTracker(direct, row, capacity) : direct);
 		}
-		boolean ordinaryBatch = proposal == null;
-		if (proposal == null) {
-			proposal = multiJoin.proposeBatch(row, capacity);
-		}
-		if (proposal == null) {
+		List<LmdbNativeStrategyProposal<BatchCursor>> variants = multiJoin.batchProposals(row, capacity);
+		if (variants.isEmpty()) {
 			LmdbNativeAttemptMetrics.recordDecline(originalExpr, LmdbNativeAttemptMetrics.PATH_BATCH,
 					"cursor-unavailable");
-			return null;
+			return List.of();
 		}
-		LmdbNativeStrategyProposal<BatchCursor> selectedProposal = proposal;
-		String strategy = selectedProposal.tag;
-		LmdbNativeStrategyProposal<NativeUnorderedInput> wrapped = new LmdbNativeStrategyProposal<>(() -> {
-			try {
-				return acceptBatch(row, selectedProposal.open(), capacity, strategy);
-			} finally {
-				selectedProposal.close();
+		List<LmdbNativeStrategyProposal<NativeUnorderedInput>> proposals = new ArrayList<>(variants.size());
+		try {
+			for (LmdbNativeStrategyProposal<BatchCursor> variant : variants) {
+				proposals.add(wrapBatchProposal(variant, row, multiJoin, capacity, true));
 			}
-		}, selectedProposal.work, selectedProposal.startupWork, selectedProposal.estRows, selectedProposal.tag,
-				selectedProposal::close).withOptionalPlanningWork(selectedProposal.planningWork());
-		// the merge and hash joins quote their own access work; the wrapper must carry it, not re-derive rows
-		LmdbNativeCostQuote quote = selectedProposal.costQuote();
+			return proposals;
+		} catch (RuntimeException | Error failure) {
+			for (LmdbNativeStrategyProposal<BatchCursor> variant : variants) {
+				KernelRuntime.closeResource(variant, failure);
+			}
+			throw failure;
+		}
+	}
+
+	private LmdbNativeStrategyProposal<NativeUnorderedInput> wrapBatchProposal(
+			LmdbNativeStrategyProposal<BatchCursor> producer, RowState row, MultiJoinPlan multiJoin,
+			int capacity, boolean ordinaryBatch) {
+		LmdbNativeStrategyProposal<NativeUnorderedInput> wrapped = producer.map(
+				cursor -> acceptBatch(row, cursor, capacity, producer.tag), producer.tag);
+		LmdbNativeCostQuote quote = producer.costQuote();
 		if (quote != null && ordinaryBatch && distinct) {
 			quote = unorderedRootConsumerQuote(quote, quote.outputRows(), multiJoin.derivedPlan(row).order, row,
 					capacity, LmdbNativeCostVectors.rowBounds(multiJoin, row, row.boundMask()).high());
 		} else if (quote != null && ordinaryBatch && orderSlots.length == 0) {
-			// Ordinary merge/hash batches expose native IDs; this root allocates the returned BindingSets. A
-			// sampled output count is their expectation, never an allocation floor or complete-run ceiling.
+			// Native IDs are materialized at this root, after the chosen join's physical work.
 			LmdbNativeCostVector materialization = LmdbNativeCostVectors.boundedRows(
 					LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION, quote.outputRows(),
 					LmdbNativeCostVectors.rowBounds(multiJoin, row, row.boundMask()));
 			quote = new LmdbNativeCostQuote(quote.startup(), quote.streaming().plus(materialization),
-					quote.outputRows(),
-					quote.ordered(), quote.distinct(), quote.chunked());
+					quote.outputRows(), quote.ordered(), quote.distinct(), quote.chunked());
 		}
-		return quote == null ? wrapped : wrapped.withCostQuote(quote);
+		return wrapped.withOptionalCostQuote(quote);
 	}
 
 	/**
@@ -2497,7 +2507,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			LmdbNativeStrategyProposal<NativeUnorderedInput> proposal, RowState row, int consumerBatchSize) {
 		if (!distinct || orderSlots.length != 0 || limit == 0L
 				|| !(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP.equals(proposal.tag)
-						|| LmdbNativeAttemptMetrics.PATH_BATCH.equals(proposal.tag)
+						|| LmdbNativeAttemptMetrics.PATH_BATCH.equals(LmdbNativeCandidate.baseId(proposal.tag))
 						|| LmdbNativeAttemptMetrics.PATH_IR_KERNEL.equals(proposal.tag)
 						|| LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED.equals(proposal.tag)
 						|| LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL.equals(proposal.tag)

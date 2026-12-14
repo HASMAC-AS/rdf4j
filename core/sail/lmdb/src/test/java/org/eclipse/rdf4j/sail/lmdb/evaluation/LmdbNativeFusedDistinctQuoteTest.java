@@ -428,7 +428,7 @@ class LmdbNativeFusedDistinctQuoteTest {
 	private static List<LmdbNativeDecisionRecord.Entry> observe(String tag) {
 		List<LmdbNativeDecisionRecord.Entry> selected = new ArrayList<>();
 		LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> {
-			assertThat(id).isEqualTo(tag);
+			assertThat(LmdbNativeCandidate.baseId(id)).isEqualTo(tag);
 			LmdbNativeDecisionRecord.Entry entry = record.entries()
 					.stream()
 					.filter(candidate -> candidate.id().equals(id))

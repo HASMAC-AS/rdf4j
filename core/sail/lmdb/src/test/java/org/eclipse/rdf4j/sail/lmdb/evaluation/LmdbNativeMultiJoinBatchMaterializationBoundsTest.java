@@ -65,7 +65,7 @@ class LmdbNativeMultiJoinBatchMaterializationBoundsTest {
 	void anOvershootingSampleIsNotAPhysicalMaterializationFloor() throws Exception {
 		Measured result = measure(120D, 0L, -1L, true);
 		assertThat(result.quote.low(Feature.OUTPUT_MATERIALIZATION))
-				.as("the real hash batch creates36 distinct BindingSet objects, not the360-row planning sample")
+				.as("the real hash batch creates36 distinct BindingSet objects, not the overshooting planning sample")
 				.isLessThanOrEqualTo(result.allocations);
 	}
 
@@ -73,7 +73,7 @@ class LmdbNativeMultiJoinBatchMaterializationBoundsTest {
 	void anUndershootingSampleDoesNotCapPhysicalMaterialization() throws Exception {
 		Measured result = measure(2D, 0L, -1L, true);
 		assertThat(result.quote.high(Feature.OUTPUT_MATERIALIZATION))
-				.as("the real hash batch creates36 BindingSets, not the six predicted by the planning sample")
+				.as("the real hash batch creates36 BindingSets, despite an undershooting planning sample")
 				.isGreaterThanOrEqualTo(result.allocations);
 	}
 
@@ -145,11 +145,15 @@ class LmdbNativeMultiJoinBatchMaterializationBoundsTest {
 	private static Measured measure(double sample, long offset, long limit, boolean knownPopulation, boolean merge)
 			throws Exception {
 		try (Fixture fixture = new Fixture(sample, knownPopulation, merge)) {
-			double expectedRows = sample * FANOUT;
-			assertThat(LmdbNativeWork.rowsOut(fixture.join, fixture.row, 0L)).isEqualTo(expectedRows);
+			// The producer now uses both input samples and a symmetric key-domain estimate. These tests
+			// validate measured consumer work independently of that separately tested cardinality formula.
+			double expectedRows = LmdbNativeJoinCardinality.expectedRows((PatternPlan) fixture.join.children[0],
+					(PatternPlan) fixture.join.children[1], fixture.row, 0L);
 			double demand = limit < 0L ? -1D : (double) (offset + limit);
+			fixture.row.demand = new NativeRowDemand((long) demand);
 			LmdbNativeCostVector producerFeatures;
-			try (LmdbNativeStrategyProposal<BatchCursor> producer = fixture.join.proposeBatch(fixture.row, CAPACITY)) {
+			try (LmdbNativeStrategyProposal<BatchCursor> producer = fixture.join.proposeBatch(fixture.row,
+					NativeBatch.rowsForDemand(fixture.row.remainingDemand()))) {
 				assertThat(producer).isNotNull();
 				LmdbNativeCostQuote quote = producer.costQuote();
 				assertThat(quote.outputRows()).isEqualTo(expectedRows);
@@ -163,7 +167,7 @@ class LmdbNativeMultiJoinBatchMaterializationBoundsTest {
 
 			List<LmdbNativeDecisionRecord.Entry> selected = new ArrayList<>();
 			LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> {
-				assertThat(id).isEqualTo(ROUTE);
+				assertThat(LmdbNativeCandidate.baseId(id)).isEqualTo(ROUTE);
 				selected.add(
 						record.entries().stream().filter(entry -> entry.id().equals(id)).findFirst().orElseThrow());
 			});
@@ -276,7 +280,7 @@ class LmdbNativeMultiJoinBatchMaterializationBoundsTest {
 			set("rdf4j.lmdb.factorizedRows.enabled", "false");
 			set(LmdbNativeMergeJoin.ENABLED_PROPERTY, Boolean.toString(merge));
 			set(LmdbNativeMergeJoin.MIN_ROWS_PROPERTY, "0");
-			set(LmdbNativeHashJoin.ENABLED_PROPERTY, "true");
+			set(LmdbNativeHashJoin.ENABLED_PROPERTY, Boolean.toString(!merge));
 			set(LmdbNativeHashJoin.MIN_ROWS_PROPERTY, "0");
 			set(LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, "false");
 			set(NativeBatch.ENABLED_PROPERTY, "true");

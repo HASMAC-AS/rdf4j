@@ -17,6 +17,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.slotsOf;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -136,30 +137,27 @@ final class MultiJoinPlan implements SlotPlan {
 		if (wildcard != null) {
 			return wildcard;
 		}
-		BatchCursor mergeJoin = LmdbNativeMergeJoin.tryOpen(this, row, capacity);
-		if (mergeJoin != null) {
-			return mergeJoin;
-		}
-		return LmdbNativeHashJoin.tryOpen(this, row, capacity);
+		return LmdbNativeJoinProposals.open(batchProposals(row, capacity), row);
 	}
 
 	/** Compare physical join quotes under the caller's demand before constructing a batch cursor. */
 	LmdbNativeStrategyProposal<BatchCursor> proposeBatch(RowState row, int capacity) {
-		LmdbNativeStrategyProposal<BatchCursor> mergeJoin = LmdbNativeMergeJoin.propose(this, row, capacity);
-		LmdbNativeStrategyProposal<BatchCursor> hashJoin;
+		return LmdbNativeJoinProposals.best(batchProposals(row, capacity), row);
+	}
+
+	/** Keep every physical orientation visible to the root selector and its consumer-specific quote. */
+	List<LmdbNativeStrategyProposal<BatchCursor>> batchProposals(RowState row, int capacity) {
+		List<LmdbNativeStrategyProposal<BatchCursor>> proposals = new ArrayList<>(
+				LmdbNativeMergeJoin.proposals(this, row, capacity));
 		try {
-			hashJoin = LmdbNativeHashJoin.propose(this, row, capacity);
+			proposals.addAll(LmdbNativeHashJoin.proposals(this, row, capacity));
+			return proposals;
 		} catch (RuntimeException | Error failure) {
-			KernelRuntime.closeResource(mergeJoin, failure);
+			for (LmdbNativeStrategyProposal<BatchCursor> proposal : proposals) {
+				KernelRuntime.closeResource(proposal, failure);
+			}
 			throw failure;
 		}
-		if (mergeJoin == null) {
-			return hashJoin;
-		}
-		if (hashJoin == null) {
-			return mergeJoin;
-		}
-		return LmdbNativeJoinProposals.best(List.of(mergeJoin, hashJoin), row);
 	}
 
 	/** The ordered physical children and filter placement for the given entry row, memoized per bound-slot mask. */

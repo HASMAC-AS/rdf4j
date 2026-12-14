@@ -129,7 +129,7 @@ class LmdbNativeBatchDistinctSampledBoundTest {
 	private static List<LmdbNativeDecisionRecord.Entry> observe() {
 		List<LmdbNativeDecisionRecord.Entry> selected = new ArrayList<>();
 		LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> {
-			assertThat(id).isEqualTo(BATCH);
+			assertThat(LmdbNativeCandidate.baseId(id)).isEqualTo(BATCH);
 			LmdbNativeDecisionRecord.Entry entry = record.entries()
 					.stream()
 					.filter(candidate -> candidate.id().equals(id))

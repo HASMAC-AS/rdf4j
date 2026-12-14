@@ -70,6 +70,17 @@ final class LmdbNativeOffers<T> extends LmdbNativeCandidateOffers<T> {
 		return this;
 	}
 
+	@FunctionalInterface
+	interface Variants<T> {
+		List<LmdbNativeStrategyProposal<T>> propose() throws IOException;
+	}
+
+	/** Keeps independently priced physical variants in the same global dispatch decision. */
+	LmdbNativeOffers<T> offerAll(String id, Variants<T> proposer) {
+		strategies.add(variants(id, proposer));
+		return this;
+	}
+
 	@Override
 	LmdbNativeCandidateOffers<T> terminalFallback(LmdbNativeCandidateOffers.Proposer<T> proposer) {
 		strategies.add(strategy("terminalFallback#" + (++anonymous), proposer, true));
@@ -78,6 +89,53 @@ final class LmdbNativeOffers<T> extends LmdbNativeCandidateOffers<T> {
 
 	List<LmdbNativeStrategy<Void, T>> strategies() {
 		return List.copyOf(strategies);
+	}
+
+	private LmdbNativeStrategy<Void, T> variants(String id, Variants<T> proposer) {
+		return new LmdbNativeStrategy<>() {
+			@Override
+			public String id() {
+				return id;
+			}
+
+			@Override
+			public LmdbNativeDecisionPoint point() {
+				return point;
+			}
+
+			@Override
+			public LmdbNativeAdmission<T> admit(Void context) throws IOException {
+				List<LmdbNativeStrategyProposal<T>> proposals = proposer.propose();
+				if (proposals == null || proposals.isEmpty()) {
+					return LmdbNativeAdmission.declined("No physical variant applies to this plan shape");
+				}
+				List<LmdbNativeStrategyProposal<T>> owned = new ArrayList<>(proposals);
+				List<LmdbNativeCandidate<T>> candidates = new ArrayList<>(owned.size());
+				try {
+					for (int i = 0; i < owned.size(); i++) {
+						LmdbNativeStrategyProposal<T> proposal = owned.get(i);
+						if (attach != null) {
+							LmdbNativeStrategyProposal<T> decorated = attach.apply(proposal);
+							if (decorated == null) {
+								throw new IllegalStateException(
+										"A proposal decorator must retain an executable variant");
+							}
+							owned.set(i, decorated);
+							proposal = decorated;
+						}
+						candidates.add(LmdbNativeStrategyProposal.candidate(proposal, fallbackEstimate)
+								.withInputSpread(inputSpread));
+					}
+					return LmdbNativeAdmission.of(candidates);
+				} catch (RuntimeException | Error failure) {
+					// None of the variants belongs to the dispatch loop until the complete admission returns.
+					for (LmdbNativeStrategyProposal<T> proposal : owned) {
+						KernelRuntime.closeResource(proposal, failure);
+					}
+					throw failure;
+				}
+			}
+		};
 	}
 
 	private LmdbNativeStrategy<Void, T> strategy(String id, LmdbNativeCandidateOffers.Proposer<T> proposer,

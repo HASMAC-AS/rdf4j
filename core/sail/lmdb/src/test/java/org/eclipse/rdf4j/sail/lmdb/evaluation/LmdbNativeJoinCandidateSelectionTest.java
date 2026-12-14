@@ -16,12 +16,39 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.junit.jupiter.api.Test;
 
 class LmdbNativeJoinCandidateSelectionTest {
+
+	@Test
+	void directBatchOpeningUsesTheSamePhysicalCompetition() throws Exception {
+		MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[0], new MaskedFilter[0]);
+		RowState row = mock(RowState.class);
+		when(row.remainingDemand()).thenReturn(NativeRowDemand.ALL);
+		BatchCursor mergeCursor = mock(BatchCursor.class);
+		BatchCursor hashCursor = mock(BatchCursor.class);
+		var merge = new LmdbNativeStrategyProposal<BatchCursor>(() -> mergeCursor, LmdbNativeWork.UNKNOWN,
+				LmdbNativeWork.ZERO, 100D, "batch(merge)", () -> {
+				}).withCostQuote(
+						LmdbNativeCostQuote.streaming(LmdbNativeCostVector.point(Feature.BATCH_ROW, 1_000D), 100D));
+		var hash = new LmdbNativeStrategyProposal<BatchCursor>(() -> hashCursor, LmdbNativeWork.UNKNOWN,
+				LmdbNativeWork.ZERO, 100D, "batch(hash)", () -> {
+				}).withCostQuote(
+						LmdbNativeCostQuote.streaming(LmdbNativeCostVector.point(Feature.BATCH_ROW, 10D), 100D));
+		try (var merges = mockStatic(LmdbNativeMergeJoin.class);
+				var hashes = mockStatic(LmdbNativeHashJoin.class);
+				var wildcard = mockStatic(LmdbWildcardPredicateBatch.class)) {
+			merges.when(() -> LmdbNativeMergeJoin.proposals(plan, row, 1)).thenReturn(List.of(merge));
+			hashes.when(() -> LmdbNativeHashJoin.proposals(plan, row, 1)).thenReturn(List.of(hash));
+			merges.when(() -> LmdbNativeMergeJoin.tryOpen(plan, row, 1)).thenReturn(mergeCursor);
+			hashes.when(() -> LmdbNativeHashJoin.tryOpen(plan, row, 1)).thenReturn(hashCursor);
+			assertThat(plan.openBatch(row, 1)).isSameAs(hashCursor);
+		}
+	}
 
 	@Test
 	void aCheaperHashProposalCompetesWithAnAvailableMerge() throws Exception {
@@ -57,8 +84,8 @@ class LmdbNativeJoinCandidateSelectionTest {
 				hashReleased, opened);
 		try (var merges = mockStatic(LmdbNativeMergeJoin.class);
 				var hashes = mockStatic(LmdbNativeHashJoin.class)) {
-			merges.when(() -> LmdbNativeMergeJoin.propose(plan, row, 1)).thenReturn(merge);
-			hashes.when(() -> LmdbNativeHashJoin.propose(plan, row, 1)).thenReturn(hash);
+			merges.when(() -> LmdbNativeMergeJoin.proposals(plan, row, 1)).thenReturn(List.of(merge));
+			hashes.when(() -> LmdbNativeHashJoin.proposals(plan, row, 1)).thenReturn(List.of(hash));
 			try (LmdbNativeStrategyProposal<BatchCursor> chosen = plan.proposeBatch(row, 1)) {
 				assertThat(chosen).isSameAs(mergeWins ? merge : hash);
 				assertThat(opened).hasValue(0);
