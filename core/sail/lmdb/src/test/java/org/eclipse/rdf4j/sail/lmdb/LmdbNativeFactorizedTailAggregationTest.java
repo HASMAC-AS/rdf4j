@@ -622,11 +622,13 @@ public class LmdbNativeFactorizedTailAggregationTest {
 				+ groupFeatures.get("parallelAggregation").getOrDefault("INDEX_SEEK", 0D))
 						.as("parallel aggregation access work: %s", groupFeatures)
 						.isGreaterThan(0D);
-		assertThat(rowFeatures).containsKey("batch");
-		assertThat(rowFeatures.get("batch").getOrDefault("SCANNED_ROW", 0D)
-				+ rowFeatures.get("batch").getOrDefault("INDEX_SEEK", 0D))
-						.as("batch access work: %s", rowFeatures)
-						.isGreaterThan(0D);
+		assertThat(rowFeatures.entrySet()).filteredOn(entry -> entry.getKey().startsWith("batch("))
+				.as("every concrete batch variant carries its own access work: %s", rowFeatures)
+				.isNotEmpty()
+				.allSatisfy(entry -> assertThat(entry.getValue().getOrDefault("SCANNED_ROW", 0D)
+						+ entry.getValue().getOrDefault("INDEX_SEEK", 0D))
+								.as("access work for %s", entry.getKey())
+								.isGreaterThan(0D));
 	}
 
 	@Test

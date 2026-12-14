@@ -92,19 +92,34 @@ public final class NativeProposalFeatures {
 
 	static Map<String, Map<String, Double>> parse(String metric) {
 		Map<String, Map<String, Double>> features = new LinkedHashMap<>();
-		for (String entry : metric.split(",")) {
-			int eq = entry.indexOf('=');
-			if (eq <= 0) {
+		int start = 0;
+		int separator = -1;
+		int depth = 0;
+		for (int position = 0; position <= metric.length(); position++) {
+			char character = position == metric.length() ? ',' : metric.charAt(position);
+			if (character == '(') {
+				depth++;
+			} else if (character == ')') {
+				depth--;
+			} else if (depth == 0 && character == '=' && separator < 0) {
+				separator = position;
+			}
+			// Variant tags carry their own commas and equals signs, for example batch(hash,build=right).
+			if (character != ',' || depth != 0) {
 				continue;
 			}
-			Map<String, Double> counts = new LinkedHashMap<>();
-			for (String count : entry.substring(eq + 1).split("\\|")) {
-				int colon = count.indexOf(':');
-				if (colon > 0) {
-					counts.put(count.substring(0, colon), Double.parseDouble(count.substring(colon + 1)));
+			if (separator > start) {
+				Map<String, Double> counts = new LinkedHashMap<>();
+				for (String count : metric.substring(separator + 1, position).split("\\|")) {
+					int colon = count.indexOf(':');
+					if (colon > 0) {
+						counts.put(count.substring(0, colon), Double.parseDouble(count.substring(colon + 1)));
+					}
 				}
+				features.put(metric.substring(start, separator).trim(), counts);
 			}
-			features.put(entry.substring(0, eq).trim(), counts);
+			start = position + 1;
+			separator = -1;
 		}
 		return features;
 	}
