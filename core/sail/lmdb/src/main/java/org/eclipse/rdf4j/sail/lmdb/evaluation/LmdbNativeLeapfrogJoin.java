@@ -735,6 +735,8 @@ final class LmdbNativeLeapfrogJoin {
 		private ParallelLeapfrog parallel;
 		private int depth = -1;
 		private long pendingMultiplicity;
+		/** Quad multiplicity of members made fully bound by a preceding stage. */
+		private long entryMultiplicity = 1L;
 		private boolean initialized;
 		private boolean exhausted;
 
@@ -742,6 +744,8 @@ final class LmdbNativeLeapfrogJoin {
 		private final boolean allowParallel;
 		/** The core filters this cursor evaluates (worker cursors receive worker-confined forks). */
 		private final MaskedFilter[] filters;
+		/** A worker inherits bound-member proofs and weights from its parent's entry and first frontier. */
+		private final boolean entryMembersValidated;
 
 		LeapfrogCursor(LeapfrogPlan plan, RowState row) {
 			this(plan, row, true, plan.filters);
@@ -752,10 +756,16 @@ final class LmdbNativeLeapfrogJoin {
 		}
 
 		LeapfrogCursor(LeapfrogPlan plan, RowState row, boolean allowParallel, MaskedFilter[] filters) {
+			this(plan, row, allowParallel, filters, false);
+		}
+
+		private LeapfrogCursor(LeapfrogPlan plan, RowState row, boolean allowParallel, MaskedFilter[] filters,
+				boolean entryMembersValidated) {
 			this.plan = plan;
 			this.row = row;
 			this.allowParallel = allowParallel;
 			this.filters = filters;
+			this.entryMembersValidated = entryMembersValidated;
 			this.probes = new NativeLmdbQuerySource.NativeProbe[plan.patterns.length];
 			this.adjacencies = new NativeLmdbQuerySource.NativeAdjacency[plan.patterns.length];
 			this.adjacencyPreds = new long[plan.patterns.length];
@@ -830,7 +840,7 @@ final class LmdbNativeLeapfrogJoin {
 					if (!acceptAll(filters, row)) {
 						return false;
 					}
-					long multiplicity = fullyBoundMultiplicity();
+					long multiplicity = boundMemberMultiplicity();
 					if (multiplicity > 0) {
 						pendingMultiplicity = multiplicity - 1;
 						return true;
@@ -841,13 +851,18 @@ final class LmdbNativeLeapfrogJoin {
 					exhausted = true;
 					return false;
 				}
+				entryMultiplicity = boundMemberMultiplicity();
+				if (entryMultiplicity <= 0L) {
+					exhausted = true;
+					return false;
+				}
 				depth = 0;
 				if (!enterLevel(0)) {
 					exhausted = true;
 					return false;
 				}
 				if (allowParallel && levels.length >= 2) {
-					parallel = ParallelLeapfrog.tryStart(plan, row, levels, filters);
+					parallel = ParallelLeapfrog.tryStart(plan, row, levels, filters, entryMultiplicity);
 				}
 			}
 			if (parallel != null) {
@@ -860,7 +875,7 @@ final class LmdbNativeLeapfrogJoin {
 					continue;
 				}
 				if (depth == levels.length - 1) {
-					long multiplicity = 1;
+					long multiplicity = entryMultiplicity;
 					for (int d = 0; d < levels.length; d++) {
 						multiplicity *= levels[d].currentMultiplicity();
 					}
@@ -1013,11 +1028,22 @@ final class LmdbNativeLeapfrogJoin {
 			return order;
 		}
 
-		/** Multiplicity of the fully-bound core (all slots pre-bound by the entry row): product of match counts. */
-		private long fullyBoundMultiplicity() throws IOException {
+		/**
+		 * Members already covered by the entry do not participate in a Level. They still constrain the result and
+		 * contribute ordinary quad multiplicity, whether some or all of the core's variables are prebound.
+		 */
+		private long boundMemberMultiplicity() throws IOException {
+			if (entryMembersValidated) {
+				// The worker's enclosing candidate replay already owns both the entry and root-frontier weights.
+				return 1L;
+			}
+			long boundMask = row.boundMask();
 			long multiplicity = 1;
 			for (int i = 0; i < plan.patterns.length; i++) {
 				PatternPlan pattern = plan.patterns[i];
+				if ((pattern.producedMask() & ~boundMask) != 0L) {
+					continue;
+				}
 				long count = 0;
 				try (PatternCursor cursor = pattern.openRaw(row)) {
 					while (cursor.next() != null) {
@@ -1843,7 +1869,8 @@ final class LmdbNativeLeapfrogJoin {
 			return new long[1 + width * PAGE_ROWS];
 		}
 
-		static ParallelLeapfrog tryStart(LeapfrogPlan plan, RowState row, Level[] levels, MaskedFilter[] filters)
+		static ParallelLeapfrog tryStart(LeapfrogPlan plan, RowState row, Level[] levels, MaskedFilter[] filters,
+				long entryMultiplicity)
 				throws IOException {
 			boolean debug = DEBUG;
 			int candidates = levels[0].values.length;
@@ -1918,7 +1945,8 @@ final class LmdbNativeLeapfrogJoin {
 			if (debug) {
 				System.err.println("[wcoj] parallel engaged: candidates=" + candidates + " workers=" + workers);
 			}
-			return new ParallelLeapfrog(plan, row, levels, reservation, sources, workers, workerFilters);
+			return new ParallelLeapfrog(plan, row, levels, reservation, sources, workers, workerFilters,
+					entryMultiplicity);
 		}
 
 		private static void closeWorkerFilters(MaskedFilter[][] workerFilters, Throwable primary) {
@@ -1945,7 +1973,8 @@ final class LmdbNativeLeapfrogJoin {
 
 		private ParallelLeapfrog(LeapfrogPlan plan, RowState row, Level[] levels,
 				LmdbNativeParallelPipelines.TaskReservation reservation,
-				NativeLmdbQuerySource.ParallelSource[] sources, int workers, MaskedFilter[][] workerFilters) {
+				NativeLmdbQuerySource.ParallelSource[] sources, int workers, MaskedFilter[][] workerFilters,
+				long entryMultiplicity) {
 			this.consumerRow = row;
 			this.reservation = reservation;
 			this.sources = sources;
@@ -1979,7 +2008,7 @@ final class LmdbNativeLeapfrogJoin {
 					var replayContext = NativeExecutionContext.captureWorkerContext();
 					java.util.concurrent.Future<?> ignored = LmdbNativeParallelPipelines.pool()
 							.submit(() -> runWorker(plan, workerSource, ownFilters, entrySlots, firstSlot, candidates,
-									candidateMults, ranges, replayContext));
+									candidateMults, entryMultiplicity, ranges, replayContext));
 					submitted++;
 				}
 			} finally {
@@ -2000,6 +2029,7 @@ final class LmdbNativeLeapfrogJoin {
 
 		private void runWorker(LeapfrogPlan sharedPlan, NativeLmdbQuerySource.ParallelSource workerSource,
 				MaskedFilter[] ownFilters, long[] entrySlots, int firstSlot, long[] candidates, long[] candidateMults,
+				long entryMultiplicity,
 				java.util.concurrent.ConcurrentLinkedQueue<int[]> ranges,
 				NativeExecutionContext.WorkerContext replayContext) {
 			try (var worker = tasks.enter(() -> {
@@ -2039,13 +2069,15 @@ final class LmdbNativeLeapfrogJoin {
 					while ((range = ranges.poll()) != null && !cancelled.get()) {
 						for (int i = range[0]; i < range[1] && !cancelled.get(); i++) {
 							long candidate = candidates[i];
-							long candidateMultiplicity = candidateMults == null ? 1 : candidateMults[i];
+							long candidateMultiplicity = entryMultiplicity
+									* (candidateMults == null ? 1 : candidateMults[i]);
 							int mark = workerRow.mark();
 							if (!workerRow.bind(firstSlot, candidate)) {
 								workerRow.rollback(mark);
 								continue;
 							}
-							try (LeapfrogCursor cursor = new LeapfrogCursor(workerPlan, workerRow, false, ownFilters)) {
+							try (LeapfrogCursor cursor = new LeapfrogCursor(workerPlan, workerRow, false, ownFilters,
+									true)) {
 								while (cursor.next()) {
 									for (long m = 0; m < candidateMultiplicity; m++) {
 										int base = 1 + rows * width;
