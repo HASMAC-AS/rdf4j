@@ -37,6 +37,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.NativeProposalFeatures;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
@@ -127,61 +128,27 @@ class LmdbNativeHashJoinBatchTest {
 		// 2026-11-03, starTwoHop on a spoc-only 3000-person store: 9.9 ms against 2.5 s for the probe chain it was
 		// quoted as, which priced it at 159 ms and handed the decision to a 1.4 s parallel pipeline)
 		System.setProperty(LmdbNativeMergeJoin.ENABLED_PROPERTY, "false");
-		Map<String, Double> batch;
+		Map<String, Map<String, Double>> features;
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			GenericPlanNode plan = connection.prepareTupleQuery(QUERY)
 					.explain(Explanation.Level.Telemetry)
 					.toGenericPlanNode();
-			batch = proposalFeatures(plan).get("batch");
+			features = NativeProposalFeatures.first(plan);
 		}
-		assertThat(batch).as("batch quote").isNotNull();
-		assertThat(batch.getOrDefault("HASH_BUILD_ROW", 0D)).as("build rows: %s", batch).isGreaterThan(0D);
-		assertThat(batch.getOrDefault("SCANNED_ROW", 0D) + batch.getOrDefault("DECODED_ROW", 0D))
-				.as("both relations read once, not a probe per build row: %s", batch)
-				.isLessThanOrEqualTo(2D * 400D);
-		assertThat(batch.getOrDefault("INDEX_SEEK", 0D)).as("no per-row probe seeks: %s", batch)
-				.isLessThanOrEqualTo(4D);
-	}
-
-	/** {@code strategy -> feature -> expected count} from the explain metric. */
-	private static Map<String, Map<String, Double>> proposalFeatures(GenericPlanNode plan) {
-		String metric = findMetric(plan, "nativeStrategyProposalFeatures");
-		assertThat(metric).as("proposal features").isNotNull();
-		Map<String, Map<String, Double>> features = new java.util.LinkedHashMap<>();
-		for (String entry : metric.split(",")) {
-			int eq = entry.indexOf('=');
-			if (eq <= 0) {
-				continue;
-			}
-			Map<String, Double> counts = new java.util.LinkedHashMap<>();
-			for (String count : entry.substring(eq + 1).split("\\|")) {
-				int colon = count.indexOf(':');
-				if (colon > 0) {
-					counts.put(count.substring(0, colon), Double.parseDouble(count.substring(colon + 1)));
-				}
-			}
-			features.put(entry.substring(0, eq).trim(), counts);
-		}
-		return features;
-	}
-
-	private static String findMetric(GenericPlanNode node, String metricName) {
-		if (node == null) {
-			return null;
-		}
-		String value = node.getStringMetricActual(metricName);
-		if (value != null) {
-			return value;
-		}
-		if (node.getPlans() != null) {
-			for (GenericPlanNode child : node.getPlans()) {
-				String found = findMetric(child, metricName);
-				if (found != null) {
-					return found;
-				}
-			}
-		}
-		return null;
+		assertThat(features).containsKeys("batch(hash,build=left)", "batch(hash,build=right)");
+		assertThat(features.entrySet()).filteredOn(entry -> entry.getKey().startsWith("batch(hash,"))
+				.allSatisfy(entry -> {
+					Map<String, Double> batch = entry.getValue();
+					assertThat(batch.getOrDefault("HASH_BUILD_ROW", 0D))
+							.as("build rows for %s: %s", entry.getKey(), batch)
+							.isGreaterThan(0D);
+					assertThat(batch.getOrDefault("SCANNED_ROW", 0D) + batch.getOrDefault("DECODED_ROW", 0D))
+							.as("both relations read once for %s: %s", entry.getKey(), batch)
+							.isLessThanOrEqualTo(2D * 400D);
+					assertThat(batch.getOrDefault("INDEX_SEEK", 0D))
+							.as("no per-row probe seeks for %s: %s", entry.getKey(), batch)
+							.isLessThanOrEqualTo(4D);
+				});
 	}
 
 	@Test
@@ -425,7 +392,7 @@ class LmdbNativeHashJoinBatchTest {
 	}
 
 	@Test
-	void byteAdmissionRefusesBuildBeyondBudgetBeforeScanning() {
+	void byteAdmissionRefusesBuildBeyondBudgetBeforeScanning() throws Exception {
 		List<String> generic = genericRows();
 		resetCounters();
 		// Budget far below the ~200-row build's physical footprint: preflight must refuse before any scan.
@@ -433,7 +400,39 @@ class LmdbNativeHashJoinBatchTest {
 				.createForTesting(1024, 1024);
 		System.setProperty(LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, "true");
 		try {
-			assertThat(rows()).isEqualTo(generic).hasSize(2000);
+			List<LmdbNativeDecisionTestAccess.Captured> decisions = new ArrayList<>();
+			try (var capture = LmdbNativeDecisionTestAccess.capture(decisions)) {
+				assertThat(rows()).isEqualTo(generic).hasSize(2000);
+			}
+			assertThat(decisions).isNotEmpty()
+					.noneMatch(
+							candidate -> candidate.admitted() && candidate.id().startsWith("batch(hash,"));
+			assertThat(LmdbNativeHashJoin.PREFLIGHT_REFUSALS.get())
+					.as("the immutable budget rejects both orientations before opening a cursor")
+					.isZero();
+			assertThat(LmdbNativeHashJoin.BUILDS.get()).as("no build after admission refusal").isZero();
+			assertThat(LmdbNativeHashJoin.queryMemoryOverride.usedBytes()).as("ledger after admission refusal")
+					.isZero();
+
+			// A cursor admitted before pressure changes still needs its bind-time preflight safety check.
+			// Bind that physical cursor directly, keeping its exact fallback bag and refusal accounting.
+			NativeSlotLayout layout = new NativeSlotLayout(Map.of("key", 0, "left", 1, "right", 2), null);
+			layout.freeze(List.of("key", "left", "right"));
+			CountingJoinSource source = new CountingJoinSource(40);
+			RowState row = new RowState(source, layout, EmptyBindingSet.getInstance());
+			assertThat(LmdbNativeAggregateCompiler.initializeRow(row, EmptyBindingSet.getInstance(), source, layout))
+					.isTrue();
+			PatternPlan probe = new PatternPlan(Term.slot(0), Term.constant(8L), Term.slot(2), Term.unbound(),
+					ContextConstraint.UNRESTRICTED, false, 40);
+			PatternPlan build = new PatternPlan(Term.slot(0), Term.constant(7L), Term.slot(1), Term.unbound(),
+					ContextConstraint.UNRESTRICTED, false, 40);
+			MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[] { probe, build }, new MaskedFilter[0]);
+			try (BatchCursor cursor = new HashJoinBatchCursor(plan, probe, build, row, new int[] { 0 }, 4,
+					LmdbNativeHashJoin.DEFAULT_MAX_BUILD_ROWS, 40D)) {
+				assertThat(directRows(cursor, row.slots.length)).containsExactlyInAnyOrderElementsOf(expectedRows(40));
+			} finally {
+				row.memoryScope.close();
+			}
 			assertThat(LmdbNativeHashJoin.PREFLIGHT_REFUSALS.get()).as("preflight refusal").isOne();
 			assertThat(LmdbNativeHashJoin.BUILDS.get()).as("no build after refusal").isZero();
 			assertThat(LmdbNativeHashJoin.LATE_REFUSALS.get()).isZero();
@@ -614,7 +613,9 @@ class LmdbNativeHashJoinBatchTest {
 		System.setProperty(LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, "true");
 		try {
 			resetCounters();
-			try (BatchCursor cursor = LmdbNativeHashJoin.tryOpen(narrowPlan, row, 4)) {
+			// Bind the intended build side: a selector may legally reverse the wide join to avoid its larger payload.
+			try (BatchCursor cursor = new HashJoinBatchCursor(narrowPlan, narrowProbe, narrowBuild, row,
+					new int[] { 0 }, 4, LmdbNativeHashJoin.DEFAULT_MAX_BUILD_ROWS, 200D)) {
 				assertThat(cursor).isNotNull();
 				assertThat(directRows(cursor, row.slots.length))
 						.containsExactlyInAnyOrder(
@@ -626,7 +627,8 @@ class LmdbNativeHashJoinBatchTest {
 			assertThat(LmdbNativeHashJoin.PREFLIGHT_REFUSALS.get()).isZero();
 
 			resetCounters();
-			try (BatchCursor cursor = LmdbNativeHashJoin.tryOpen(widePlan, row, 4)) {
+			try (BatchCursor cursor = new HashJoinBatchCursor(widePlan, wideProbe, wideBuild, row,
+					new int[] { 0 }, 4, LmdbNativeHashJoin.DEFAULT_MAX_BUILD_ROWS, 200D)) {
 				assertThat(cursor).isNotNull();
 				assertThat(directRows(cursor, row.slots.length))
 						.containsExactlyInAnyOrder(

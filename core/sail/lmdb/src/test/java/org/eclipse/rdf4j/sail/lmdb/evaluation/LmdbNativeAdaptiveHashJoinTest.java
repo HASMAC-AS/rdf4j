@@ -12,14 +12,11 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
-import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.OptionalDouble;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -80,16 +77,30 @@ class LmdbNativeAdaptiveHashJoinTest {
 	@Test
 	void aSerialKernelDoesNotPayForConfiguredParallelBuildReplays() {
 		Fixture fixture = fixture(5_000D, 10_000D);
-		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
-		when(source.meanFanOut(LEFT_PREDICATE, true)).thenReturn(OptionalDouble.of(1D));
-		when(source.meanFanOut(RIGHT_PREDICATE, true)).thenReturn(OptionalDouble.of(1D));
+		// Supply actual access costs: both relations require scans, so one serial hash pass beats repeated probes.
+		NativeLmdbQuerySource source = new LmdbNativeFanOutFactsTest.StatsSource(15_000L)
+				.predicate(LEFT_PREDICATE, 1D, 5_000L)
+				.predicate(RIGHT_PREDICATE, 1D, 10_000L);
+		PatternPlan left = new PatternPlan(fixture.left.s, fixture.left.p, fixture.left.o, fixture.left.c,
+				fixture.left.contexts, false, null, "", null, fixture.left.staticEstimate, source.indexAccessProfile());
+		PatternPlan right = new PatternPlan(fixture.right.s, fixture.right.p, fixture.right.o, fixture.right.c,
+				fixture.right.contexts, false, null, "", null, fixture.right.staticEstimate,
+				source.indexAccessProfile());
+		MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[] { left, right }, new MaskedFilter[0]);
 		RowState row = new RowState(source, fixture.row.layout, EmptyBindingSet.getInstance());
 		assertThat(LmdbNativeAggregateCompiler.initializeRow(row, EmptyBindingSet.getInstance(), source, row.layout))
 				.isTrue();
+		LmdbNativeHashJoin.KernelHashPlan serial = LmdbNativeHashJoin.tryPlanKernel(
+				plan, left, right, row);
+		assertThat(serial).as("the serial physical access profile favors a hash build").isNotNull();
 		try (var parallel = mockStatic(LmdbNativeParallelKernelRows.class)) {
 			parallel.when(LmdbNativeParallelKernelRows::expectedBuildReplays).thenReturn(64D);
-			assertThat(LmdbNativeHashJoin.tryPlanKernel(fixture.plan, fixture.left, fixture.right, row))
-					.isNotNull();
+			LmdbNativeHashJoin.KernelHashPlan configured = LmdbNativeHashJoin.tryPlanKernel(
+					plan, left, right, row);
+			assertThat(configured).isNotNull();
+			assertThat(configured.build).isSameAs(serial.build);
+			assertThat(configured.probe).isSameAs(serial.probe);
+			assertThat(configured.buildRowsEstimate).isEqualTo(serial.buildRowsEstimate);
 		} finally {
 			row.memoryScope.close();
 		}
