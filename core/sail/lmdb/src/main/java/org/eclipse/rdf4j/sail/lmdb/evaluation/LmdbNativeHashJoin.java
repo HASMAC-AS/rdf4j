@@ -17,7 +17,9 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.slotsOf;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -229,23 +231,61 @@ final class LmdbNativeHashJoin {
 	}
 
 	static LmdbNativeStrategyProposal<BatchCursor> propose(MultiJoinPlan plan, RowState row, int capacity) {
-		// A proposal is compared against the actual cursor/kernel quotes by the selector. Do not
-		// discard it first using the legacy leftRows * SEEK heuristic for directly opened cursors.
-		Candidate candidate = tryPlan(plan, row, false);
-		if (candidate == null) {
-			return null;
-		}
-		return new LmdbNativeStrategyProposal<>(() -> candidate.open(plan, row, capacity), candidate.estCost,
-				LmdbNativeAttemptMetrics.PATH_BATCH)
-						.withCostQuote(costQuote(plan, candidate.probe, candidate.build, row, capacity));
+		return LmdbNativeJoinProposals.best(proposals(plan, row, capacity), row);
 	}
 
 	/**
-	 * Quote the preferred physical hash pass, not the point estimates as exact counts. A build may be refused
-	 * before or during its sweep, and an empty completed build never opens the probe. Retain the cost of the
-	 * discarded build as well as the entire row-cursor retry in the ceiling.
+	 * Both legal build directions must reach the selector. Their full-run input reads may be identical while their
+	 * mandatory startup, payload width, and cost under a consumer limit are different.
+	 */
+	static List<LmdbNativeStrategyProposal<BatchCursor>> proposals(MultiJoinPlan plan, RowState row, int capacity) {
+		Candidate candidate = tryPlan(plan, row, false);
+		if (candidate == null) {
+			return List.of();
+		}
+		Candidate reversed = new Candidate((PatternPlan) candidate.build, candidate.probe, candidate.keySlots,
+				candidate.maxBuildRows, candidate.estCost,
+				candidate.probe.estimateForBoundMask(row.boundMask(), row.source));
+		List<LmdbNativeStrategyProposal<BatchCursor>> proposals = new ArrayList<>(2);
+		addProposal(proposals, plan, candidate, row, capacity);
+		addProposal(proposals, plan, reversed, row, capacity);
+		return List.copyOf(proposals);
+	}
+
+	private static void addProposal(List<LmdbNativeStrategyProposal<BatchCursor>> proposals, MultiJoinPlan plan,
+			Candidate candidate, RowState row, int capacity) {
+		double probeRows = candidate.probe.estimateForBoundMask(row.boundMask(), row.source);
+		if (probeRows < Long.getLong(MIN_ROWS_PROPERTY, 0L) || !preflightPossible(candidate, false)) {
+			return;
+		}
+		String buildSide = candidate.build == plan.children[0] ? "left" : "right";
+		proposals.add(new LmdbNativeStrategyProposal<>(() -> candidate.open(plan, row, capacity), candidate.estCost,
+				LmdbNativeAttemptMetrics.PATH_BATCH + "(hash,build=" + buildSide + ")")
+						.withCostQuote(costQuote(plan, candidate.probe, candidate.build, row, capacity)));
+	}
+
+	/** The immutable byte limit can disprove admission; current pressure stays a bind-time decision. */
+	private static boolean preflightPossible(Candidate candidate, boolean kernel) {
+		if (!kernel && !byteAdmissionEnabled()) {
+			return true;
+		}
+		int payloadWidth = Long.bitCount(candidate.build.producedMask()
+				& ~HashJoinBatchCursor.maskOf(candidate.keySlots));
+		long rows = (long) Math.ceil(Math.max(1D, candidate.buildRowsEstimate));
+		return estimateBuildBytes(rows, candidate.keySlots.length, payloadWidth) <= queryMemory().perQueryMaxBytes();
+	}
+
+	/**
+	 * Quote the preferred physical hash pass, not the point estimates as exact counts. A build may be refused before or
+	 * during its sweep, and an empty completed build never drains the probe. Retain the cost of the discarded build as
+	 * well as the entire row-cursor retry in the ceiling.
 	 */
 	static LmdbNativeCostQuote costQuote(MultiJoinPlan plan, PatternPlan probe, SlotPlan build, RowState row,
+			int capacity) {
+		return costQuote((SlotPlan) plan, probe, build, row, capacity);
+	}
+
+	private static LmdbNativeCostQuote costQuote(SlotPlan plan, PatternPlan probe, SlotPlan build, RowState row,
 			int capacity) {
 		long mask = row.boundMask();
 		var buildBounds = LmdbNativeCostVectors.rowBounds(build, row, mask);
@@ -256,41 +296,87 @@ final class LmdbNativeHashJoin {
 				buildBounds, row);
 		double probeRows = LmdbNativeCostVectors.expectedRows(LmdbNativeCostVectors.rows(probe, row, mask),
 				probeBounds, row);
-		double outputRows = LmdbNativeCostVectors.rows(plan, row, mask);
+		double outputRows = plan instanceof MultiJoinPlan join
+				&& join.children[0] instanceof PatternPlan left && join.children[1] instanceof PatternPlan right
+						? LmdbNativeJoinCardinality.expectedRows(left, right, row, mask)
+						: LmdbNativeCostVectors.rows(plan, row, mask);
 		double expectedMatches = LmdbNativeCostVectors.expectedRows(outputRows, matches, row);
 		var batchRow = LmdbNativeCostVector.Feature.BATCH_ROW;
-		var startup = LmdbNativeCostVectors.plan(build, row, mask, batchRow)
+		int rowCap = Math.max(1, Integer.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS));
+		boolean expectedRefusal = buildRows > rowCap;
+		var buildAccess = build instanceof PatternPlan
+				? LmdbNativeCostVectors.plan(build, row, mask, batchRow)
+				: LmdbNativePlanExecutionProfile.profile(build, row, mask,
+						LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL);
+		if (expectedRefusal && build instanceof PatternPlan) {
+			// The next matching row proves overflow, but the raw sweep has already filled a complete input batch.
+			// Residual index visits may still precede that row, so only the expectation earns a prefix discount.
+			buildAccess = expectedBuildPrefix(buildAccess, Math.min(1D, (rowCap + 1D) / buildRows));
+		}
+		var inserted = new LmdbNativeWork.RowBounds(0D, Math.min(rowCap, buildBounds.high()));
+		var startup = buildAccess
 				.plus(LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.HASH_BUILD_ROW,
-						buildRows, buildBounds));
-		var producer = buildBounds.high() == 0D ? LmdbNativeCostVector.zero()
+						Math.min(buildRows, rowCap), inserted));
+		var probeWork = buildBounds.high() == 0D ? LmdbNativeCostVector.zero()
 				: LmdbNativeCostVectors.plan(probe, row, mask, batchRow)
 						.plus(LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.HASH_PROBE,
-								probeRows, probeBounds))
-						.plus(LmdbNativeCostVectors.boundedRows(batchRow, expectedMatches, matches));
+								probeRows, probeBounds));
+		var emission = LmdbNativeCostVectors.boundedRows(batchRow, expectedMatches, matches);
 
 		// The fallback is a row cursor converted into batches. Its filters, like the successful hash path's
 		// filters, are applied outside the raw batch cursor, so do not charge them twice.
-		var unfiltered = plan.filters.length == 0 ? plan : new MultiJoinPlan(plan.children, new MaskedFilter[0]);
+		MaskedFilter[] filters = plan instanceof MultiJoinPlan join ? join.filters : new MaskedFilter[0];
+		SlotPlan unfiltered = plan instanceof MultiJoinPlan join && filters.length != 0
+				? new MultiJoinPlan(join.children, new MaskedFilter[0])
+				: plan;
 		var retry = LmdbNativePlanExecutionProfile.profile(unfiltered, row, mask,
 				LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL)
 				.plus(LmdbNativeCostVectors.boundedRows(batchRow, expectedMatches, matches));
-		if (buildBounds.low() == 0D) {
-			producer = alternativeBounds(producer, LmdbNativeCostVector.zero());
+		if (expectedRefusal) {
+			probeWork = alternativeBounds(LmdbNativeCostVector.zero(), probeWork);
+			emission = alternativeBounds(retry, emission);
+		} else {
+			probeWork = alternativeBounds(probeWork, LmdbNativeCostVector.zero());
+			emission = alternativeBounds(emission, retry);
 		}
-		producer = alternativeBounds(producer, retry);
 		startup = alternativeBounds(startup, LmdbNativeCostVector.zero());
 
-		for (MaskedFilter filter : plan.filters) {
+		for (MaskedFilter filter : filters) {
 			// No filter selectivity is certified. Every candidate match may reach each filter.
-			producer = producer.plus(LmdbNativePlanExecutionProfile.nativeFilter(filter.filter, row,
+			emission = emission.plus(LmdbNativePlanExecutionProfile.nativeFilter(filter.filter, row,
 					mask | plan.producedMask(), expectedMatches, matches));
 		}
-		// Even LIMIT 1 fills a whole output batch; an unknown output population earns no fractional credit.
+		// Probe buffers and output batches are independent populations. One duplicate chain can fill an output
+		// batch from a single probe, but the cursor has already read and hashed a complete probe buffer. Conversely,
+		// a sparse join must visit enough probe buffers to fill the downstream output batch.
 		if (outputRows > 0D && Double.isFinite(outputRows) && capacity > 0) {
+			var probes = new LmdbNativeCostQuote.ChunkedWork(probeWork, probeRows, capacity)
+					.withBufferedConsumer(outputRows, capacity);
 			return new LmdbNativeCostQuote(startup, LmdbNativeCostVector.zero(), outputRows, false, false,
-					new LmdbNativeCostQuote.ChunkedWork(producer, outputRows, capacity));
+					new LmdbNativeCostQuote.ChunkedWork(emission, outputRows, capacity).withIndependentPhase(probes));
 		}
-		return new LmdbNativeCostQuote(startup, producer, Double.NaN, false, false);
+		var quote = new LmdbNativeCostQuote(startup, probeWork.plus(emission), Double.NaN, false, false);
+		return matches.high() == 0D ? quote.withOutputRows(0D).withProvenEmptyOutput() : quote;
+	}
+
+	private static LmdbNativeCostVector expectedBuildPrefix(LmdbNativeCostVector full, double fraction) {
+		var result = LmdbNativeCostVector.builder();
+		for (var feature : LmdbNativeCostVector.Feature.values()) {
+			double expected = full.expected(feature);
+			switch (feature) {
+			case OPEN, INDEX_SEEK, BRANCH_OPEN, SORT_N_LOG2_N:
+				break; // Opening and any blocking sort precede the first insertion.
+			case SCANNED_ROW, DECODED_ROW:
+				expected = Math.min(expected,
+						Math.ceil(expected * fraction / NativeBatch.DEFAULT_ROWS) * NativeBatch.DEFAULT_ROWS);
+				break;
+			default:
+				expected *= fraction;
+				break;
+			}
+			result.add(feature, 0D, expected, full.high(feature));
+		}
+		return result.build();
 	}
 
 	private static LmdbNativeCostVector alternativeBounds(LmdbNativeCostVector preferred,
@@ -350,7 +436,9 @@ final class LmdbNativeHashJoin {
 			probe = left;
 			probeRows = leftRows;
 		}
-		long minimumRows = Long.getLong(MIN_ROWS_PROPERTY, DEFAULT_MIN_ROWS);
+		// Explicit floors remain policy. The default floor is only a legacy direct-open heuristic; a priced
+		// proposal can be profitable below it when each nested-loop probe has to perform a residual scan.
+		long minimumRows = Long.getLong(MIN_ROWS_PROPERTY, directOpen ? DEFAULT_MIN_ROWS : 0L);
 		if (probeRows < minimumRows) {
 			return reject(row, "below-min-rows");
 		}
@@ -370,13 +458,13 @@ final class LmdbNativeHashJoin {
 	 * {@code HashBuild}/{@code HashProbe} pair itself. Declines are quiet: the probe chain still lowers, so the
 	 * interpreted decline census must not double-count.
 	 * <p>
-	 * Admission compares the expected work of the serial hash implementation against the derived-order probe
-	 * chain when measured statistics can price it. This shared choice is also used by the parallel proposal,
-	 * whose own quote charges the private build per partition. Charging all configured parallel workers here
-	 * would exclude a useful serial kernel even when the selector cannot or will not use those workers.
-	 * This is an expected-work gate, not interval dominance; the candidate quotes retain the proven bounds.
-	 * Fully bound membership probes use their actual access profile, and other unpriceable links decline
-	 * hash admission rather than inventing an expensive structural pseudo-cardinality.
+	 * Admission compares the expected work of the serial hash implementation against the derived-order probe chain when
+	 * measured statistics can price it. This shared choice is also used by the parallel proposal, whose own quote
+	 * charges the private build per partition. Charging all configured parallel workers here would exclude a useful
+	 * serial kernel even when the selector cannot or will not use those workers. This is an expected-work gate, not
+	 * interval dominance; the candidate quotes retain the proven bounds. Fully bound membership probes use their actual
+	 * access profile, and other unpriceable links decline hash admission rather than inventing an expensive structural
+	 * pseudo-cardinality.
 	 */
 	static KernelHashPlan tryPlanKernel(MultiJoinPlan multiJoin, PatternPlan left, PatternPlan right, RowState row) {
 		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"))) {
@@ -429,10 +517,11 @@ final class LmdbNativeHashJoin {
 	/**
 	 * The derived-order probe-chain expected work, or NaN unless every link is priceable from source statistics: a
 	 * finite uncorrelated static estimate, a sampled mean fan-out once earlier links bind one end of a constant
-	 * predicate, or a logically fully-keyed membership probe (every SPO field constant or bound by earlier links).
-	 * Its physical access profile prices a covered seek or a residual walk, not automatically one seek. This is an expected-cost comparison only; it
-	 * does not narrow the conservative work interval. Structural pseudo-cardinality is deliberately excluded, and an
-	 * unpriceable chain declines hash admission instead of falling back to a separate coarse cross-product heuristic.
+	 * predicate, or a logically fully-keyed membership probe (every SPO field constant or bound by earlier links). Its
+	 * physical access profile prices a covered seek or a residual walk, not automatically one seek. This is an
+	 * expected-cost comparison only; it does not narrow the conservative work interval. Structural pseudo-cardinality
+	 * is deliberately excluded, and an unpriceable chain declines hash admission instead of falling back to a separate
+	 * coarse cross-product heuristic.
 	 */
 	private static double directChainExpectedWork(MultiJoinPlan multiJoin, RowState row, long boundMask) {
 		MultiJoinPlan.OrderedPlan derived = multiJoin.derivedPlan(boundMask);
@@ -477,8 +566,8 @@ final class LmdbNativeHashJoin {
 	}
 
 	/**
-	 * Knowing every SPO field is not the same as having an index on those fields. Preserve the actual access
-	 * route (including residual scans, sources and graph multiplicity) when its profile is available.
+	 * Knowing every SPO field is not the same as having an index on those fields. Preserve the actual access route
+	 * (including residual scans, sources and graph multiplicity) when its profile is available.
 	 */
 	static double membershipExpectedWork(PatternPlan pattern, RowState row, long mask) {
 		if (pattern.knownEmptyProbe(row, mask)) {
