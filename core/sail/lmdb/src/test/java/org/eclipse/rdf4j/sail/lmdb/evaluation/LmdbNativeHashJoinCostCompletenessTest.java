@@ -334,6 +334,34 @@ class LmdbNativeHashJoinCostCompletenessTest {
 	}
 
 	@Test
+	void aKernelWithoutAdjacencyPaysForItsScanBufferBeforeEmittingDuplicates() {
+		Fixture fixture = fixture(100D, 1_000D, false);
+		fixture.source.leftFanout = 100D;
+		fixture.source.rightFanout = 1_000D;
+		assertThat(fixture.right.accessProfile.adjacencyPossible()).isFalse();
+		var plan = new LmdbNativeHashJoin.KernelHashPlan(fixture.right, fixture.left, new int[] { 0 },
+				1_000_000, 100D);
+		try (var lowering = mockStatic(LmdbNativeKernelLowering.class, CALLS_REAL_METHODS)) {
+			lowering.when(() -> LmdbNativeKernelLowering.preferredRowHashPlan(fixture.join, fixture.row))
+					.thenReturn(plan);
+			lowering.when(LmdbNativeKernelLowering::scanSourcesEnabled).thenReturn(true);
+			var lowered = LmdbNativeKernelLowering.lowerRows(fixture.join, fixture.row, null, true);
+			assertThat(lowered).as("the no-adjacency bind retry retains a scan-backed hash plan").isNotNull();
+			List<LmdbNativeKernelIr.Node> nodes = new ArrayList<>();
+			LmdbNativeKernelIr.visitNodes(lowered.kernel.pipeline, nodes::add);
+			assertThat(nodes).anyMatch(LmdbNativeKernelIr.HashProbe.class::isInstance)
+					.anyMatch(LmdbNativeKernelIr.ScanQuad.class::isInstance);
+			var quote = LmdbNativeKernelHashCostQuote.quote(fixture.join, fixture.row, Feature.GENERATED_ROW,
+					100_000D, 8);
+			assertThat(quote.forSlice(1D).expected(Feature.DECODED_ROW)
+					- quote.startup().expected(Feature.DECODED_ROW))
+					.as("a known unavailable adjacency still causes the ScanQuad 256-row raw prefetch")
+					.isGreaterThanOrEqualTo(KernelRuntime.SCAN_BATCH_ROWS);
+			assertThat(quote.forSlice(1D).expected(Feature.HASH_PROBE)).isEqualTo(1D);
+		}
+	}
+
+	@Test
 	void anExactKeyDomainCorrectsAnExternallySuppliedKernelBuildEstimate() {
 		Fixture fixture = fixture(2D, 100D, false);
 		fixture.source.leftExactDomain = 10L;

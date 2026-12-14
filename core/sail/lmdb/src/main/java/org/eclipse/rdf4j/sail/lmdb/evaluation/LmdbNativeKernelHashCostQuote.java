@@ -98,9 +98,9 @@ final class LmdbNativeKernelHashCostQuote {
 			LmdbNativeCostVector rows) {
 	}
 
-	/** A retained range proves ScanQuad access; ordinary adjacency probes retain their existing input contract. */
+	/** Ranges and an unavailable adjacency index prove ScanQuad access before view binding. */
 	private static ProbePhases probePhases(LmdbNativeHashJoin.KernelHashPlan plan, LmdbNativeCostVector work) {
-		if (plan.probe.range == null) {
+		if (!knownScan(plan.probe)) {
 			return new ProbePhases(LmdbNativeCostVector.zero(), LmdbNativeCostVector.zero(), work);
 		}
 		var startup = LmdbNativeCostVector.builder();
@@ -127,6 +127,11 @@ final class LmdbNativeKernelHashCostQuote {
 			}
 		}
 		return new ProbePhases(startup.build(), access.build(), rows.build());
+	}
+
+	private static boolean knownScan(PatternPlan pattern) {
+		return pattern.range != null || LmdbNativeKernelLowering.scanSourcesEnabled()
+				&& pattern.accessProfile != null && !pattern.accessProfile.adjacencyPossible();
 	}
 
 	/** The ordinary serial kernel producer, with the same output-buffer contract as a hash candidate. */
@@ -271,12 +276,13 @@ final class LmdbNativeKernelHashCostQuote {
 	private static LmdbNativeCostVector buildVector(LmdbNativeHashJoin.KernelHashPlan plan, RowState row,
 			Feature rowFeature) {
 		LmdbNativeWork.RowBounds rows = plan.build.rowBounds(row, row.boundMask());
-		// A retained range must use its exact scan; otherwise adjacency remains preferred but can be replaced by a
-		// scan after view binding fails. Both alternatives complete before any probe row can be published.
-		LmdbNativeCostVector access = plan.build.range == null
-				? LmdbNativePlanExecutionProfile.kernelVector(plan.build, row, row.boundMask(), rowFeature)
-				: scanPattern(plan.build, row, row.boundMask(), rowFeature);
-		if (plan.build.range == null && LmdbNativeKernelLowering.scanSourcesEnabled()) {
+		// A retained range or absent adjacency index requires a scan. An advertised view may still fail at bind
+		// time; keep that scan alternative's ceiling without pretending to know which individual views will bind.
+		boolean scan = knownScan(plan.build);
+		LmdbNativeCostVector access = scan
+				? scanPattern(plan.build, row, row.boundMask(), rowFeature)
+				: LmdbNativePlanExecutionProfile.kernelVector(plan.build, row, row.boundMask(), rowFeature);
+		if (!scan && LmdbNativeKernelLowering.scanSourcesEnabled()) {
 			access = withAlternativeBounds(access, scanPattern(plan.build, row, row.boundMask(), rowFeature));
 		}
 		double buildRows = expectedBuildRows(plan, row);
@@ -320,12 +326,11 @@ final class LmdbNativeKernelHashCostQuote {
 
 	private static LmdbNativeCostVector probeVector(LmdbNativeHashJoin.KernelHashPlan plan, RowState row,
 			Feature rowFeature, double probeRows) {
-		// A retained range is semantic: ordinary lowering must use its exact ScanQuad or decline. Price that
-		// scanner, not the access arbiter's hypothetical adjacency spill sort, while keeping scanned and returned
-		// rows distinct. A plain probe preserves its existing access quote.
-		LmdbNativeCostVector access = plan.probe.range == null
-				? LmdbNativePlanExecutionProfile.kernelVector(plan.probe, row, row.boundMask(), rowFeature)
-				: scanPattern(plan.probe, row, row.boundMask(), rowFeature);
+		// A required ScanQuad uses its exact LMDB access, including residual visits. Other probes preserve their
+		// preferred quote; view availability remains a bind-time fact, not a sampled certainty.
+		LmdbNativeCostVector access = knownScan(plan.probe)
+				? scanPattern(plan.probe, row, row.boundMask(), rowFeature)
+				: LmdbNativePlanExecutionProfile.kernelVector(plan.probe, row, row.boundMask(), rowFeature);
 		LmdbNativeWork.RowBounds rows = plan.probe.rowBounds(row, row.boundMask());
 		return LmdbNativeJoinInputCost.patternWork(plan.probe, row, row.boundMask(), access, rowFeature, probeRows)
 				.plus(rowOccurrences(Feature.HASH_PROBE, probeRows, rows));
