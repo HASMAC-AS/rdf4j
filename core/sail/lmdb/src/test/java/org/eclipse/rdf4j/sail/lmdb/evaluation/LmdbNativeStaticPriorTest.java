@@ -72,6 +72,25 @@ class LmdbNativeStaticPriorTest {
 	}
 
 	@Test
+	void sampledParallelMergeSizesDoNotProveAWorkInterval() {
+		ParallelShape shape = new ParallelShape(true, 500_000D, true, 20D, 1000D);
+		LmdbNativeCostVector quote = LmdbNativeStaticPrior.parallelMerge(shape, 8);
+		assertThat(quote.expected(Feature.GROUP_UPDATE)).isEqualTo(140D);
+		assertThat(quote.low(Feature.GROUP_UPDATE)).isZero();
+		assertThat(quote.high(Feature.GROUP_UPDATE)).isPositive().isInfinite();
+	}
+
+	@Test
+	void unknownParallelMergeSizesAreNotProvenFree() {
+		ParallelShape shape = new ParallelShape(true, 500_000D, true, Double.NaN, Double.NaN);
+		assertThat(LmdbNativeStaticPrior.parallelMerge(shape, 8).high(Feature.GROUP_UPDATE))
+				.isPositive().isInfinite();
+		ParallelShape owned = new ParallelShape(true, 500_000D, true, Double.NaN, Double.NaN, 20D);
+		assertThat(LmdbNativeStaticPrior.parallelMerge(owned, 8).high(Feature.OUTPUT_MATERIALIZATION))
+				.isPositive().isInfinite();
+	}
+
+	@Test
 	void theUnknownShapeKeepsTheFlatRule() {
 		assertThat(LmdbNativeStaticPrior.parallelSpeedup(ParallelShape.UNKNOWN, 8))
 				.isEqualTo(LmdbNativeStaticPrior

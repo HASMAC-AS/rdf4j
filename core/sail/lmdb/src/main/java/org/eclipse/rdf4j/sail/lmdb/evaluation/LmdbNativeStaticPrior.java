@@ -290,17 +290,21 @@ final class LmdbNativeStaticPrior {
 		if (shape == null || !shape.aggregate() || workers < 2) {
 			return LmdbNativeCostVector.zero();
 		}
+		double groups = Double.isFinite(shape.groups()) ? shape.groups() : shape.rowsOut();
 		if (shape.completeGroupLookups() > 0) {
-			return LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.INDEX_SEEK, shape.completeGroupLookups())
-					.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION,
-							shape.groups()));
+			return LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.INDEX_SEEK, shape.completeGroupLookups())
+					.plus(estimatedMerge(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION, groups, 1));
 		}
-		double groups = Double.isNaN(shape.groups()) ? shape.rowsOut() : shape.groups();
-		double perTable = Double.isNaN(shape.rowsOut()) ? groups : Math.min(groups, shape.rowsOut());
-		if (Double.isNaN(perTable)) {
-			return LmdbNativeCostVector.zero();
-		}
-		return LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.GROUP_UPDATE, perTable * (workers - 1));
+		double perTable = Double.isFinite(shape.rowsOut()) ? Math.min(groups, shape.rowsOut()) : groups;
+		// Group and input populations are estimates, not the observed sizes of the workers' tables.
+		return estimatedMerge(LmdbNativeCostVector.Feature.GROUP_UPDATE, perTable, workers - 1);
+	}
+
+	private static LmdbNativeCostVector estimatedMerge(LmdbNativeCostVector.Feature feature, double rows,
+			int repetitions) {
+		double expected = Double.isFinite(rows) ? Math.max(0D, rows) : 0D;
+		return LmdbNativeCostVector.bounds(feature, 0D, expected, LmdbNativeCostQuote.UNBOUNDED_COUNT)
+				.scale(repetitions);
 	}
 
 	static double measuredParallelSpeedup(String tag, int workers) {
