@@ -245,16 +245,23 @@ final class LmdbNativeHashJoin {
 		}
 		Candidate reversed = new Candidate((PatternPlan) candidate.build, candidate.probe, candidate.keySlots,
 				candidate.maxBuildRows, candidate.estCost,
-				candidate.probe.estimateForBoundMask(row.boundMask(), row.source));
+				expectedRows(candidate.probe, row));
 		List<LmdbNativeStrategyProposal<BatchCursor>> proposals = new ArrayList<>(2);
-		addProposal(proposals, plan, candidate, row, capacity);
-		addProposal(proposals, plan, reversed, row, capacity);
+		// Equal physical prices keep registration order. Prefer the smaller table without inventing a
+		// nanoseconds-per-byte coefficient or excluding the other legal direction.
+		if (buildBytes(reversed) < buildBytes(candidate)) {
+			addProposal(proposals, plan, reversed, row, capacity);
+			addProposal(proposals, plan, candidate, row, capacity);
+		} else {
+			addProposal(proposals, plan, candidate, row, capacity);
+			addProposal(proposals, plan, reversed, row, capacity);
+		}
 		return List.copyOf(proposals);
 	}
 
 	private static void addProposal(List<LmdbNativeStrategyProposal<BatchCursor>> proposals, MultiJoinPlan plan,
 			Candidate candidate, RowState row, int capacity) {
-		double probeRows = candidate.probe.estimateForBoundMask(row.boundMask(), row.source);
+		double probeRows = expectedRows(candidate.probe, row);
 		if (probeRows < Long.getLong(MIN_ROWS_PROPERTY, 0L) || !preflightPossible(candidate, false)) {
 			return;
 		}
@@ -269,16 +276,26 @@ final class LmdbNativeHashJoin {
 		if (!kernel && !byteAdmissionEnabled()) {
 			return true;
 		}
+		return buildBytes(candidate) <= queryMemory().perQueryMaxBytes();
+	}
+
+	private static long buildBytes(Candidate candidate) {
 		int payloadWidth = Long.bitCount(candidate.build.producedMask()
 				& ~HashJoinBatchCursor.maskOf(candidate.keySlots));
 		long rows = (long) Math.ceil(Math.max(1D, candidate.buildRowsEstimate));
-		return estimateBuildBytes(rows, candidate.keySlots.length, payloadWidth) <= queryMemory().perQueryMaxBytes();
+		return estimateBuildBytes(rows, candidate.keySlots.length, payloadWidth);
+	}
+
+	private static double expectedRows(SlotPlan plan, RowState row) {
+		long mask = row.boundMask();
+		return LmdbNativeCostVectors.expectedRows(LmdbNativeCostVectors.rows(plan, row, mask),
+				LmdbNativeCostVectors.rowBounds(plan, row, mask), row);
 	}
 
 	/**
-	 * Quote the preferred physical hash pass, not the point estimates as exact counts. A build may be refused before or
-	 * during its sweep, and an empty completed build never drains the probe. Retain the cost of the discarded build as
-	 * well as the entire row-cursor retry in the ceiling.
+	 * Quote the preferred physical hash pass, not the point estimates as exact counts. A build may be refused
+	 * before or during its sweep, and an empty completed build never drains the probe. Retain the cost of the
+	 * discarded build as well as the entire row-cursor retry in the ceiling.
 	 */
 	static LmdbNativeCostQuote costQuote(MultiJoinPlan plan, PatternPlan probe, SlotPlan build, RowState row,
 			int capacity) {
@@ -422,8 +439,8 @@ final class LmdbNativeHashJoin {
 		if (!safeContextKeys(left, right, keyMask)) {
 			return reject(row, "context-key");
 		}
-		double leftRows = left.estimateForBoundMask(row.boundMask(), row.source);
-		double rightRows = right.estimateForBoundMask(row.boundMask(), row.source);
+		double leftRows = expectedRows(left, row);
+		double rightRows = expectedRows(right, row);
 		PatternPlan build;
 		PatternPlan probe;
 		double probeRows;
@@ -443,7 +460,7 @@ final class LmdbNativeHashJoin {
 			return reject(row, "below-min-rows");
 		}
 		double indexNestedLoopCost = leftRows * RuntimeBuildAdmission.SEEK_WORK_UNITS;
-		double hashCost = LmdbNativeWork.batchCost(leftRows, rightRows);
+		double hashCost = Math.min(Double.MAX_VALUE, leftRows + rightRows);
 		if (!Double.isFinite(hashCost) || directOpen && !(hashCost < indexNestedLoopCost)) {
 			return reject(row, "higher-cost");
 		}
@@ -458,13 +475,13 @@ final class LmdbNativeHashJoin {
 	 * {@code HashBuild}/{@code HashProbe} pair itself. Declines are quiet: the probe chain still lowers, so the
 	 * interpreted decline census must not double-count.
 	 * <p>
-	 * Admission compares the expected work of the serial hash implementation against the derived-order probe chain when
-	 * measured statistics can price it. This shared choice is also used by the parallel proposal, whose own quote
-	 * charges the private build per partition. Charging all configured parallel workers here would exclude a useful
-	 * serial kernel even when the selector cannot or will not use those workers. This is an expected-work gate, not
-	 * interval dominance; the candidate quotes retain the proven bounds. Fully bound membership probes use their actual
-	 * access profile, and other unpriceable links decline hash admission rather than inventing an expensive structural
-	 * pseudo-cardinality.
+	 * Admission compares the expected work of the serial hash implementation against the derived-order probe
+	 * chain when measured statistics can price it. This shared choice is also used by the parallel proposal,
+	 * whose own quote charges the private build per partition. Charging all configured parallel workers here
+	 * would exclude a useful serial kernel even when the selector cannot or will not use those workers.
+	 * This is an expected-work gate, not interval dominance; the candidate quotes retain the proven bounds.
+	 * Fully bound membership probes use their actual access profile, and other unpriceable links decline
+	 * hash admission rather than inventing an expensive structural pseudo-cardinality.
 	 */
 	static KernelHashPlan tryPlanKernel(MultiJoinPlan multiJoin, PatternPlan left, PatternPlan right, RowState row) {
 		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"))) {
@@ -517,11 +534,10 @@ final class LmdbNativeHashJoin {
 	/**
 	 * The derived-order probe-chain expected work, or NaN unless every link is priceable from source statistics: a
 	 * finite uncorrelated static estimate, a sampled mean fan-out once earlier links bind one end of a constant
-	 * predicate, or a logically fully-keyed membership probe (every SPO field constant or bound by earlier links). Its
-	 * physical access profile prices a covered seek or a residual walk, not automatically one seek. This is an
-	 * expected-cost comparison only; it does not narrow the conservative work interval. Structural pseudo-cardinality
-	 * is deliberately excluded, and an unpriceable chain declines hash admission instead of falling back to a separate
-	 * coarse cross-product heuristic.
+	 * predicate, or a logically fully-keyed membership probe (every SPO field constant or bound by earlier links).
+	 * Its physical access profile prices a covered seek or a residual walk, not automatically one seek. This is an expected-cost comparison only; it
+	 * does not narrow the conservative work interval. Structural pseudo-cardinality is deliberately excluded, and an
+	 * unpriceable chain declines hash admission instead of falling back to a separate coarse cross-product heuristic.
 	 */
 	private static double directChainExpectedWork(MultiJoinPlan multiJoin, RowState row, long boundMask) {
 		MultiJoinPlan.OrderedPlan derived = multiJoin.derivedPlan(boundMask);
@@ -566,8 +582,8 @@ final class LmdbNativeHashJoin {
 	}
 
 	/**
-	 * Knowing every SPO field is not the same as having an index on those fields. Preserve the actual access route
-	 * (including residual scans, sources and graph multiplicity) when its profile is available.
+	 * Knowing every SPO field is not the same as having an index on those fields. Preserve the actual access
+	 * route (including residual scans, sources and graph multiplicity) when its profile is available.
 	 */
 	static double membershipExpectedWork(PatternPlan pattern, RowState row, long mask) {
 		if (pattern.knownEmptyProbe(row, mask)) {

@@ -12,7 +12,11 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.spy;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -59,6 +63,19 @@ class LmdbNativeHashJoinCostCompletenessTest {
 	}
 
 	@Test
+	void missingPointEstimateDoesNotDiscardABoundedPhysicalProposal() {
+		System.setProperty(LmdbNativeHashJoin.MIN_ROWS_PROPERTY, "0");
+		Fixture fixture = fixture(4D, 6D, false);
+		PatternPlan left = spy(fixture.left);
+		doReturn(Double.NaN).when(left).estimateForBoundMask(0L, fixture.source);
+		MultiJoinPlan join = new MultiJoinPlan(new SlotPlan[] { left, fixture.right }, new MaskedFilter[0]);
+		try (var proposal = LmdbNativeHashJoin.propose(join, fixture.row, 8)) {
+			assertThat(proposal).as("a missing sample must retain the available physical access quote").isNotNull();
+		}
+		assertThat(fixture.source.opened).isEmpty();
+	}
+
+	@Test
 	void anExpectedRowCapRefusalPricesItsPartialBuildAndCompleteRetry() {
 		System.setProperty(LmdbNativeHashJoin.MAX_BUILD_ROWS_PROPERTY, "3");
 		Fixture fixture = fixture(20_000D, 5_000D, false);
@@ -97,6 +114,19 @@ class LmdbNativeHashJoinCostCompletenessTest {
 		}
 		assertThat(manager.usedBytes()).isZero();
 		fixture.row.memoryScope.close();
+	}
+
+	@Test
+	void equallyPricedBuildsPreferTheSmallerPayloadEvenWithoutByteAdmission() {
+		System.setProperty(LmdbNativeHashJoin.MIN_ROWS_PROPERTY, "0");
+		Fixture fixture = fixture(100D, 100D, false);
+		PatternPlan wideRight = pattern(RIGHT, 2, Term.slot(3), 100D, fixture.source.profile);
+		MultiJoinPlan join = new MultiJoinPlan(new SlotPlan[] { fixture.left, wideRight }, new MaskedFilter[0]);
+		try (var proposal = LmdbNativeHashJoin.propose(join, fixture.row, 8)) {
+			assertThat(proposal).isNotNull();
+			assertThat(proposal.tag).isEqualTo("batch(hash,build=left)");
+		}
+		assertThat(fixture.source.opened).isEmpty();
 	}
 
 	@Test
