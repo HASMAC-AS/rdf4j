@@ -113,41 +113,75 @@ final class LmdbNativeHashJoin {
 		return candidate == null ? null : candidate.open(plan, row, capacity);
 	}
 
-	/** Existing hash admission and build/probe implementation, with grouped rather than flat output. */
-	static LmdbNativeFactorCursor tryOpenFactors(MultiJoinPlan plan, RowState row, int capacity) {
+	/** Existing hash implementation, with the chosen orientation's counted or tuple-valued output. */
+	static LmdbNativeFactorCursor tryOpenFactors(MultiJoinPlan plan, RowState row, int capacity) throws IOException {
 		return tryOpenFactors(plan, row, capacity, 0L);
 	}
 
-	static LmdbNativeFactorCursor tryOpenFactors(MultiJoinPlan plan, RowState row, int capacity, long scalarDemand) {
-		if (!LmdbNativeFactorRows.enabled() || row.encounterOrderRequired)
+	static LmdbNativeFactorCursor tryOpenFactors(MultiJoinPlan plan, RowState row, int capacity, long scalarDemand)
+			throws IOException {
+		List<LmdbNativeStrategyProposal<LmdbNativeFactorCursor>> proposals = new ArrayList<>(
+				proposalsFactors(plan, row, capacity, scalarDemand));
+		if (proposals.isEmpty()) {
 			return null;
-		for (MaskedFilter filter : plan.filters) {
-			if (filter.mask < 0L)
-				return null;
-			// Tuple selections are not yet represented; an embedded payload filter consumes that tuple now.
-			scalarDemand |= filter.mask;
 		}
-		Candidate candidate = selectCandidate(plan, candidates(plan, row), row, capacity);
-		if (candidate == null)
-			return null;
-		long payloadMask = candidate.build.producedMask() & ~HashJoinBatchCursor.maskOf(candidate.keySlots);
-		// Tuple transport currently requires assured-bound columns, not per-tuple nullable binding masks.
-		if ((payloadMask & ~SlotPlan.assuredMask(candidate.build)) != 0L || (payloadMask & row.boundMask()) != 0L)
-			return null;
+		proposals.add(new LmdbNativeStrategyProposal<LmdbNativeFactorCursor>(() -> null, Double.NaN,
+				LmdbNativeAttemptMetrics.PATH_NESTED_LOOP).withCostQuote(factorFallbackQuote(plan, row)));
+		try (var selected = LmdbNativeJoinProposals.best(proposals, row)) {
+			return selected == null ? null : selected.open();
+		}
+	}
+
+	/** Preserve factor transport while allowing merge and grouped hash to compete at the same decision point. */
+	static List<LmdbNativeStrategyProposal<LmdbNativeFactorCursor>> proposalsFactors(MultiJoinPlan plan,
+			RowState row, int capacity, long scalarDemand) {
+		if (!LmdbNativeFactorRows.enabled() || row.encounterOrderRequired) {
+			return List.of();
+		}
+		long demanded = scalarDemand;
+		for (MaskedFilter filter : plan.filters) {
+			if (filter.mask < 0L) {
+				return List.of();
+			}
+			// Tuple selections are not represented here. A payload filter consumes every matching tuple now.
+			demanded |= filter.mask;
+		}
+		final long actualDemand = demanded;
+		List<LmdbNativeStrategyProposal<LmdbNativeFactorCursor>> proposals = new ArrayList<>(2);
+		for (Candidate candidate : candidates(plan, row)) {
+			long payload = candidate.build.producedMask() & ~HashJoinBatchCursor.maskOf(candidate.keySlots);
+			// Borrowed tuples require assured columns and cannot shadow an entry binding.
+			if ((payload & ~SlotPlan.assuredMask(candidate.build)) != 0L || (payload & row.boundMask()) != 0L) {
+				continue;
+			}
+			String side = candidate.build == plan.children[0] ? "left" : "right";
+			proposals.add(new LmdbNativeStrategyProposal<>(
+					() -> openFactors(plan, candidate, row, capacity, actualDemand), candidate.estCost,
+					LmdbNativeAttemptMetrics.PATH_BATCH + "(hash,groups,build=" + side + ")")
+							.withCostQuote(costQuote(plan, candidate.probe, candidate.build, row, capacity, true,
+									actualDemand)));
+		}
+		return List.copyOf(proposals);
+	}
+
+	private static LmdbNativeFactorCursor openFactors(MultiJoinPlan plan, Candidate candidate, RowState row,
+			int capacity, long scalarDemand) {
 		HashJoinBatchCursor core = new HashJoinBatchCursor(new MultiJoinPlan(plan.children, new MaskedFilter[0]),
 				candidate.probe, candidate.build, row, candidate.keySlots, capacity,
 				candidate.maxBuildRows, candidate.buildRowsEstimate);
 		LmdbNativeFactorCursor grouped = new HashJoinFactorCursor(core, scalarDemand);
 		try {
-			for (MaskedFilter filter : plan.filters)
+			for (MaskedFilter filter : plan.filters) {
 				grouped = LmdbNativeFactorRows.restrict(grouped, filter.filter, row, filter.mask);
+			}
 			return grouped;
 		} catch (RuntimeException | Error failure) {
 			try {
 				grouped.close();
 			} catch (Throwable closing) {
-				if (closing != failure)
+				if (closing != failure) {
 					failure.addSuppressed(closing);
+				}
 			}
 			throw failure;
 		}
@@ -302,12 +336,30 @@ final class LmdbNativeHashJoin {
 
 	/** The ordinary cursor retry, including the output batch it fills before returning to its caller. */
 	static LmdbNativeCostQuote batchFallbackQuote(SlotPlan plan, RowState row, int capacity) {
+		return fallbackQuote(plan, row, capacity, LmdbNativeCostVector.Feature.BATCH_ROW);
+	}
+
+	static LmdbNativeCostQuote factorFallbackQuote(SlotPlan plan, RowState row) {
+		return fallbackQuote(plan, row, 1, LmdbNativeCostVector.Feature.INTERPRETED_ROW);
+	}
+
+	/** Scalar factors wrap delivered rows; the underlying merge's producer batches keep their original rounding. */
+	static LmdbNativeCostQuote scalarFactorQuote(SlotPlan plan, RowState row, LmdbNativeCostQuote input) {
+		var bounds = LmdbNativeCostVectors.rowBounds(plan, row, row.boundMask());
+		var transport = LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.INTERPRETED_ROW,
+				LmdbNativeCostVectors.expectedRows(input.outputRows(), bounds, row), bounds);
+		return new LmdbNativeCostQuote(input.startup(), input.streaming().plus(transport), input.outputRows(),
+				input.ordered(), input.distinct(), input.chunked(), input.inputSpread(), input.outputProvenEmpty());
+	}
+
+	private static LmdbNativeCostQuote fallbackQuote(SlotPlan plan, RowState row, int capacity,
+			LmdbNativeCostVector.Feature rowFeature) {
 		long mask = row.boundMask();
 		double outputRows = outputRows(plan, row);
 		var bounds = LmdbNativeCostVectors.rowBounds(plan, row, mask);
 		var work = LmdbNativePlanExecutionProfile.profile(plan, row, mask,
 				LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL)
-				.plus(LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.BATCH_ROW,
+				.plus(LmdbNativeCostVectors.boundedRows(rowFeature,
 						LmdbNativeCostVectors.expectedRows(outputRows, bounds, row), bounds));
 		if (outputRows > 0D && Double.isFinite(outputRows) && capacity > 0) {
 			return new LmdbNativeCostQuote(LmdbNativeCostVector.zero(), LmdbNativeCostVector.zero(), outputRows,
@@ -357,6 +409,11 @@ final class LmdbNativeHashJoin {
 
 	private static LmdbNativeCostQuote costQuote(SlotPlan plan, PatternPlan probe, SlotPlan build, RowState row,
 			int capacity) {
+		return costQuote(plan, probe, build, row, capacity, false, 0L);
+	}
+
+	private static LmdbNativeCostQuote costQuote(SlotPlan plan, PatternPlan probe, SlotPlan build, RowState row,
+			int capacity, boolean factorOutput, long scalarDemand) {
 		long mask = row.boundMask();
 		var buildBounds = LmdbNativeCostVectors.rowBounds(build, row, mask);
 		var probeBounds = LmdbNativeCostVectors.rowBounds(probe, row, mask);
@@ -369,6 +426,14 @@ final class LmdbNativeHashJoin {
 		double outputRows = outputRows(plan, row);
 		double expectedMatches = LmdbNativeCostVectors.expectedRows(outputRows, matches, row);
 		var batchRow = LmdbNativeCostVector.Feature.BATCH_ROW;
+		var emittedRow = factorOutput ? LmdbNativeCostVector.Feature.INTERPRETED_ROW : batchRow;
+		long payload = build.producedMask() & ~(probe.producedMask() & build.producedMask() & ~mask);
+		boolean retainGroups = factorOutput && (payload & scalarDemand) == 0L;
+		// A counted chain or a borrowed payload tuple leaves this cursor once per matched probe. Neither
+		// transport walks the duplicate pairs until a downstream consumer actually demands their payloads.
+		double emittedRows = retainGroups ? Math.min(probeRows, expectedMatches) : expectedMatches;
+		var emittedBounds = retainGroups
+				? new LmdbNativeWork.RowBounds(0D, Math.min(probeBounds.high(), matches.high())) : matches;
 		int rowCap = Math.max(1, Integer.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS));
 		boolean expectedRefusal = buildRows > rowCap;
 		var buildAccess = build instanceof PatternPlan
@@ -388,7 +453,7 @@ final class LmdbNativeHashJoin {
 				: LmdbNativeCostVectors.plan(probe, row, mask, batchRow)
 						.plus(LmdbNativeCostVectors.boundedRows(LmdbNativeCostVector.Feature.HASH_PROBE,
 								probeRows, probeBounds));
-		var emission = LmdbNativeCostVectors.boundedRows(batchRow, expectedMatches, matches);
+		var emission = LmdbNativeCostVectors.boundedRows(emittedRow, emittedRows, emittedBounds);
 
 		// The fallback is a row cursor converted into batches. Its filters, like the successful hash path's
 		// filters, are applied outside the raw batch cursor, so do not charge them twice.
@@ -398,10 +463,11 @@ final class LmdbNativeHashJoin {
 				: plan;
 		var retry = LmdbNativePlanExecutionProfile.profile(unfiltered, row, mask,
 				LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL)
-				.plus(LmdbNativeCostVectors.boundedRows(batchRow, expectedMatches, matches));
+				.plus(LmdbNativeCostVectors.boundedRows(emittedRow, expectedMatches, matches));
 		if (expectedRefusal) {
 			probeWork = alternativeBounds(LmdbNativeCostVector.zero(), probeWork);
 			emission = alternativeBounds(retry, emission);
+			emittedRows = expectedMatches;
 		} else {
 			probeWork = alternativeBounds(probeWork, LmdbNativeCostVector.zero());
 			emission = alternativeBounds(emission, retry);
@@ -409,18 +475,20 @@ final class LmdbNativeHashJoin {
 		startup = alternativeBounds(startup, LmdbNativeCostVector.zero());
 
 		for (MaskedFilter filter : filters) {
-			// No filter selectivity is certified. Every candidate match may reach each filter.
+			// Payload filters made the build scalar above; probe/key filters run once on a retained group.
+			// A refused build can still retry every candidate pair, so filters retain the Cartesian ceiling.
 			emission = emission.plus(LmdbNativePlanExecutionProfile.nativeFilter(filter.filter, row,
-					mask | plan.producedMask(), expectedMatches, matches));
+					mask | plan.producedMask(), emittedRows, matches));
 		}
 		// Probe buffers and output batches are independent populations. One duplicate chain can fill an output
 		// batch from a single probe, but the cursor has already read and hashed a complete probe buffer. Conversely,
 		// a sparse join must visit enough probe buffers to fill the downstream output batch.
 		if (outputRows > 0D && Double.isFinite(outputRows) && capacity > 0) {
+			int outputBatch = factorOutput ? 1 : capacity;
 			var probes = new LmdbNativeCostQuote.ChunkedWork(probeWork, probeRows, capacity)
-					.withBufferedConsumer(outputRows, capacity);
+					.withBufferedConsumer(outputRows, outputBatch);
 			return new LmdbNativeCostQuote(startup, LmdbNativeCostVector.zero(), outputRows, false, false,
-					new LmdbNativeCostQuote.ChunkedWork(emission, outputRows, capacity).withIndependentPhase(probes));
+					new LmdbNativeCostQuote.ChunkedWork(emission, emittedRows, outputBatch).withIndependentPhase(probes));
 		}
 		var quote = new LmdbNativeCostQuote(startup, probeWork.plus(emission), Double.NaN, false, false);
 		return matches.high() == 0D ? quote.withOutputRows(0D).withProvenEmptyOutput() : quote;

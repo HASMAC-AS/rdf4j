@@ -94,29 +94,45 @@ final class MultiJoinPlan implements SlotPlan {
 	@Override
 	public LmdbNativeFactorCursor openFactors(RowState row, long scalarDemand) throws IOException {
 		LmdbNativeFactorCursor grouped = LmdbNativePackedFtree.openFactors(this, row);
-		if (grouped != null || !LmdbNativeFactorRows.enabled() || row.encounterOrderRequired)
+		if (grouped != null || !LmdbNativeFactorRows.enabled() || row.encounterOrderRequired) {
 			return grouped;
-		// Preserve the existing wildcard, then merge, then hash batch preference. Unsupported grouped
-		// outputs remain valid scalar factor producers; borrowing must not disable an applicable shortcut.
-		int capacity = NativeBatch.configuredRows();
-		BatchCursor merge = LmdbWildcardPredicateBatch.tryOpenPayload(this, row, capacity);
-		if (merge == null)
-			merge = LmdbNativeMergeJoin.tryOpen(this, row, capacity);
-		if (merge != null) {
+		}
+		int capacity = NativeBatch.rowsForDemand(row.remainingDemand());
+		BatchCursor wildcard = LmdbWildcardPredicateBatch.tryOpenPayload(this, row, capacity);
+		if (wildcard != null) {
 			try {
-				RowCursor rows = LmdbWildcardPredicateBatch.asRows(merge, row, capacity);
+				RowCursor rows = LmdbWildcardPredicateBatch.asRows(wildcard, row, capacity);
 				return rows == null ? null : LmdbNativeFactorRows.scalar(rows, row.slots.length);
 			} catch (RuntimeException | Error failure) {
-				try {
-					merge.close();
-				} catch (Throwable closing) {
-					if (closing != failure)
-						failure.addSuppressed(closing);
-				}
+				KernelRuntime.closeResource(wildcard, failure);
 				throw failure;
 			}
 		}
-		return LmdbNativeHashJoin.tryOpenFactors(this, row, capacity, scalarDemand);
+		List<LmdbNativeStrategyProposal<LmdbNativeFactorCursor>> proposals = new ArrayList<>();
+		List<LmdbNativeStrategyProposal<BatchCursor>> merges = LmdbNativeMergeJoin.proposals(this, row, capacity);
+		try {
+			for (LmdbNativeStrategyProposal<BatchCursor> merge : merges) {
+				proposals.add(merge.map(cursor -> {
+					RowCursor rows = LmdbWildcardPredicateBatch.asRows(cursor, row, capacity);
+					return rows == null ? null : LmdbNativeFactorRows.scalar(rows, row.slots.length);
+				}, merge.tag).withCostQuote(LmdbNativeHashJoin.scalarFactorQuote(this, row, merge.costQuote())));
+			}
+			proposals.addAll(LmdbNativeHashJoin.proposalsFactors(this, row, capacity, scalarDemand));
+			LmdbNativeCostQuote fallback = LmdbNativeHashJoin.factorFallbackQuote(this, row);
+			proposals.add(new LmdbNativeStrategyProposal<LmdbNativeFactorCursor>(
+					() -> LmdbNativeFactorRows.scalar(open(row), row.slots.length), LmdbNativeWork.UNKNOWN,
+					LmdbNativeWork.ZERO, fallback.outputRows(), "batch(factors,chain)", () -> {
+					}).withCostQuote(fallback));
+		} catch (RuntimeException | Error failure) {
+			for (LmdbNativeStrategyProposal<LmdbNativeFactorCursor> proposal : proposals) {
+				KernelRuntime.closeResource(proposal, failure);
+			}
+			for (LmdbNativeStrategyProposal<BatchCursor> merge : merges) {
+				KernelRuntime.closeResource(merge, failure);
+			}
+			throw failure;
+		}
+		return LmdbNativeJoinProposals.open(proposals, row);
 	}
 
 	@Override
