@@ -80,8 +80,8 @@ final class LmdbNativeCostVectors {
 			return perRow(feature, count);
 		}
 		double entries = statementCount(row);
-		return Double.isNaN(entries) ? unbounded()
-				: LmdbNativeCostVector.bounds(feature, 0D, entries / 2D, LmdbNativeCostQuote.UNBOUNDED_COUNT);
+		return LmdbNativeCostVector.bounds(feature, 0D, Double.isNaN(entries) ? 0D : entries / 2D,
+				LmdbNativeCostQuote.UNBOUNDED_COUNT);
 	}
 
 	/**
@@ -111,6 +111,9 @@ final class LmdbNativeCostVectors {
 
 	/** Keep a finite product's saturated nominal count separate from an overflowed physical ceiling. */
 	static LmdbNativeCostVector perRowProduct(Feature feature, double rows, double repetitions, RowState row) {
+		if (repetitions == 0D) {
+			return LmdbNativeCostVector.zero();
+		}
 		if (!Double.isFinite(rows) || !Double.isFinite(repetitions)) {
 			return perRow(feature, multiply(rows, repetitions), row);
 		}
@@ -1142,7 +1145,7 @@ final class LmdbNativeCostVectors {
 	/** {@code count} occurrences of {@code feature}; an unknown count makes the vector unbounded. */
 	static LmdbNativeCostVector perRow(Feature feature, double count) {
 		if (!Double.isFinite(count)) {
-			return unbounded();
+			return LmdbNativeCostVector.bounds(feature, 0D, 0D, LmdbNativeCostQuote.UNBOUNDED_COUNT);
 		}
 		return count <= 0D ? LmdbNativeCostVector.zero() : LmdbNativeCostVector.point(feature, count);
 	}

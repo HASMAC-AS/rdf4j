@@ -37,6 +37,26 @@ class LmdbNativeCostVectorNumericalTest {
 	}
 
 	@Test
+	void unknownCountsRetainTheFeatureBeingPriced() {
+		for (double rows : new double[] { Double.NaN, Double.POSITIVE_INFINITY }) {
+			for (LmdbNativeCostVector vector : new LmdbNativeCostVector[] {
+					LmdbNativeCostVectors.perRow(Feature.GENERATED_ROW, rows),
+					LmdbNativeCostVectors.perRow(Feature.GENERATED_ROW, rows, null) }) {
+				assertThat(vector.high(Feature.GENERATED_ROW)).isPositive().isInfinite();
+				assertThat(vector.high(Feature.SCANNED_ROW)).isZero();
+			}
+		}
+	}
+
+	@Test
+	void zeroOperationsPerRowRequireNoWorkEvenWithUnknownCardinality() {
+		for (double rows : new double[] { Double.NaN, Double.POSITIVE_INFINITY }) {
+			assertThat(LmdbNativeCostVectors.perRowProduct(Feature.GROUP_UPDATE, rows, 0D,
+					LmdbNativeCostVectorsTest.row(1000L)).high(Feature.GROUP_UPDATE)).isZero();
+		}
+	}
+
+	@Test
 	void anInfiniteRowCountRemainsUnpricedInsteadOfAbortingAdmission() {
 		LmdbNativeCostVector vector = LmdbNativeCostVectors.perRow(Feature.GENERATED_ROW,
 				Double.POSITIVE_INFINITY);
