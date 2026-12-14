@@ -35,7 +35,7 @@ final class LmdbNativeJoinInputCost {
 			return expected;
 		}
 		PredicateDomains domains = predicateDomains(pattern, row, boundMask);
-		return domains == null ? expected : Math.max(expected, domains.minimum(bounds));
+		return domains == null ? expected : domains.expected(expected, bounds);
 	}
 
 	static double boundedEstimate(double estimate, LmdbNativeWork.RowBounds bounds, RowState row) {
@@ -44,9 +44,9 @@ final class LmdbNativeJoinInputCost {
 	}
 
 	/**
-	 * Normalize the matching-row transport independently of finding those rows. AccessFacts already bounds its
-	 * expectations by the captured source population. Its residual index visits and adjacency directory work can
-	 * exceed matching rows, so their physical features and ceilings must remain untouched here.
+	 * Normalize matching-row transport independently of residual index visits and adjacency directory work. Only an
+	 * exact whole-predicate domain can repair the existing access expectation here; repricing uses the same access
+	 * arithmetic and retains any alternative-access ceiling carried by the caller.
 	 */
 	static LmdbNativeCostVector patternWork(PatternPlan pattern, RowState row, long boundMask,
 			LmdbNativeCostVector work, Feature rowFeature, double expectedRows) {
@@ -59,9 +59,11 @@ final class LmdbNativeJoinInputCost {
 		LmdbNativeWork.RowBounds bounds = LmdbNativeCostVectors.rowBounds(pattern, row, boundMask);
 		double expected = boundedEstimate(expectedRows, bounds, row);
 		LmdbNativeCostVector access = null;
-		if (expected > work.expected(Feature.DECODED_ROW) && pattern.accessProfile != null) {
+		double decoded = work.expected(Feature.DECODED_ROW);
+		if ((expected > decoded || expected == 0D && decoded > 0D) && pattern.accessProfile != null) {
 			PredicateDomains domains = predicateDomains(pattern, row, boundMask);
-			if (domains != null && domains.minimum(bounds) > work.expected(Feature.DECODED_ROW)) {
+			if (domains != null && (domains.empty(bounds) || domains.minimum(bounds) > decoded)) {
+				expected = domains.expected(expected, bounds);
 				LmdbNativeAccessFacts.Quote quote = LmdbNativeAccessFacts.forPattern(pattern, row.source)
 						.quote(pattern.physicalMask(boundMask), expected);
 				access = (scanOnly ? quote.withoutAdjacency() : quote).vector(pattern.accessProfile.sources(), 1);
@@ -107,8 +109,27 @@ final class LmdbNativeJoinInputCost {
 
 	/** Keep the raw optional counts so cardinality can reject contradictory exact metadata without sampling again. */
 	record PredicateDomains(OptionalLong subjects, OptionalLong objects) {
-		OptionalLong exact(boolean bySubject) {
-			return bySubject ? subjects : objects;
+		OptionalLong exact(boolean bySubject, LmdbNativeWork.RowBounds bounds) {
+			OptionalLong count = bySubject ? subjects : objects;
+			// A contradictory zero is invalid exact metadata, not permission to substitute a sampled empty domain.
+			return zero(count) && !empty(bounds) ? OptionalLong.of(-1L) : count;
+		}
+
+		double expected(double estimate, LmdbNativeWork.RowBounds bounds) {
+			return empty(bounds) ? 0D : Math.max(estimate, minimum(bounds));
+		}
+
+		boolean empty(LmdbNativeWork.RowBounds bounds) {
+			return bounds.low() == 0D && (zero(subjects) || zero(objects))
+					&& !positive(subjects) && !positive(objects);
+		}
+
+		private static boolean zero(OptionalLong count) {
+			return count.isPresent() && count.getAsLong() == 0L;
+		}
+
+		private static boolean positive(OptionalLong count) {
+			return count.isPresent() && count.getAsLong() > 0L;
 		}
 
 		double minimum(LmdbNativeWork.RowBounds bounds) {

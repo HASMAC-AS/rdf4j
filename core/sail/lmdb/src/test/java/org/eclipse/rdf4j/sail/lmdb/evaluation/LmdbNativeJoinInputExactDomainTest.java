@@ -50,8 +50,11 @@ class LmdbNativeJoinInputExactDomainTest {
 
 	@Test
 	void eitherEndpointDomainCanEstablishTheWholePredicateMinimum() {
-		StatsSource statistics = new StatsSource(48L).predicate(1L, 1D, 10L).predicate(2L, 1D, 10L)
-				.predicateByObject(1L, 1D, 14L).predicateByObject(2L, 1D, 14L).adjacencyServed(true);
+		StatsSource statistics = new StatsSource(48L).predicate(1L, 1D, 10L)
+				.predicate(2L, 1D, 10L)
+				.predicateByObject(1L, 1D, 14L)
+				.predicateByObject(2L, 1D, 14L)
+				.adjacencyServed(true);
 		RowState row = LmdbNativeFactorizedQuoteTest.row(statistics);
 		try {
 			PatternPlan left = pattern(1L, 1, 2D);
@@ -172,7 +175,8 @@ class LmdbNativeJoinInputExactDomainTest {
 	}
 
 	private static RowState row(boolean exact, long keys) {
-		StatsSource statistics = new StatsSource(48L).predicate(1L, 1D, keys).predicate(2L, 1D, keys)
+		StatsSource statistics = new StatsSource(48L).predicate(1L, 1D, keys)
+				.predicate(2L, 1D, keys)
 				.adjacencyServed(exact);
 		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class, delegatesTo(statistics));
 		doReturn("spoc").when(source).indexName(any(StatementOrder.class), anyLong(), anyLong(), anyLong(), anyLong());

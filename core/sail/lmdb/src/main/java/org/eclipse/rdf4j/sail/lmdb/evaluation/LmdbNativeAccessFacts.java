@@ -171,19 +171,19 @@ final class LmdbNativeAccessFacts {
 
 	/** Prices the pattern with the given physical fields bound; constant terms are always bound. */
 	Quote quote(int physicalMask) {
-		return quote(physicalMask, 0D);
+		return quote(physicalMask, Double.NaN);
 	}
 
-	/** A physical join may establish a larger whole-predicate population from an exact key-domain count. */
-	Quote quote(int physicalMask, double minimumOutputRows) {
+	/** An exact whole-predicate domain can repair the expected population; NaN preserves the ordinary estimator. */
+	Quote quote(int physicalMask, double outputRows) {
 		int mask = physicalMask | constantMask();
 		int scans = pattern.contexts.isFixed() && (mask & CONTEXT) == 0 ? pattern.contexts.ids.length : 1;
 		if (pattern.contexts.isFixed()) {
 			mask |= CONTEXT;
 		}
-		double minimum = Double.isFinite(minimumOutputRows)
-				? Math.max(0D, Math.min(profile.entries(), minimumOutputRows)) : 0D;
-		double rows = Math.max(rows(mask), minimum);
+		double rows = Double.isFinite(outputRows)
+				? Math.max(0D, Math.min(profile.entries(), outputRows))
+				: rows(mask);
 		int prefix = profile.prefixMask(pattern.statementOrder, mask);
 		double seek = LmdbNativeWork.SEEK * profile.sources() * scans;
 		double entries = (double) profile.entries() * scans;

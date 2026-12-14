@@ -26,10 +26,10 @@ final class LmdbNativeJoinCardinality {
 	 * For an unrestricted predicate pair sharing one endpoint, use the two populations and their key domains. The
 	 * smaller domain is assumed to overlap the larger: {@code leftRows * rightRows / max(leftKeys, rightKeys)}. This
 	 * familiar uniform-domain estimate is symmetric, accounts for missing keys, and retains bag multiplicities. Even
-	 * exact domain sizes do not prove their intersection, so callers must keep a zero lower bound and a Cartesian
-	 * upper bound. Captured input populations constrain inconsistent samples. An exact key domain also requires at
-	 * least that many input records, but a sampled domain cannot establish such a minimum. Restricted inputs and
-	 * composite keys retain the compiler's directional fan-out estimate within their physical population bounds.
+	 * exact domain sizes do not prove their intersection, so callers must keep a zero lower bound and a Cartesian upper
+	 * bound. Captured input populations constrain inconsistent samples. An exact key domain also requires at least that
+	 * many input records, but a sampled domain cannot establish such a minimum. Restricted inputs and composite keys
+	 * retain the compiler's directional fan-out estimate within their physical population bounds.
 	 */
 	static double expectedRows(PatternPlan left, PatternPlan right, RowState row, long boundMask) {
 		LmdbNativeWork.RowBounds leftBounds = LmdbNativeCostVectors.rowBounds(left, row, boundMask);
@@ -42,6 +42,10 @@ final class LmdbNativeJoinCardinality {
 		double rightRows = boundedExpected(LmdbNativeCostVectors.rows(right, row, boundMask), rightBounds);
 		var leftDomains = LmdbNativeJoinInputCost.predicateDomains(left, row, boundMask);
 		var rightDomains = LmdbNativeJoinInputCost.predicateDomains(right, row, boundMask);
+		if (leftDomains != null && leftDomains.empty(leftBounds)
+				|| rightDomains != null && rightDomains.empty(rightBounds)) {
+			return 0D;
+		}
 		if (leftDomains != null) {
 			leftRows = Math.max(leftRows, leftDomains.minimum(leftBounds));
 		}
@@ -56,9 +60,9 @@ final class LmdbNativeJoinCardinality {
 			Boolean rightBySubject = endpoint(right, key);
 			if (leftBySubject != null && rightBySubject != null) {
 				KeyDomain leftDomain = keyDomain(row.source, left.p.constant, leftBySubject, leftBounds,
-						leftDomains.exact(leftBySubject));
+						leftDomains.exact(leftBySubject, leftBounds));
 				KeyDomain rightDomain = keyDomain(row.source, right.p.constant, rightBySubject, rightBounds,
-						rightDomains.exact(rightBySubject));
+						rightDomains.exact(rightBySubject, rightBounds));
 				if (leftDomain.keys == 0D || rightDomain.keys == 0D) {
 					return 0D;
 				}
@@ -98,11 +102,13 @@ final class LmdbNativeJoinCardinality {
 			// Contradictory metadata cannot describe the captured source. Discard the domain rather than
 			// converting its exactness into an impossible population or a false empty-output expectation.
 			return keys < 0L || keys > population.high() || keys == 0L && population.low() > 0D
-					? UNKNOWN_DOMAIN : new KeyDomain(keys, true);
+					? UNKNOWN_DOMAIN
+					: new KeyDomain(keys, true);
 		}
 		OptionalDouble sampled = source.distinctFanOutKeys(predicate, bySubject);
 		return sampled.isPresent() && positiveFinite(sampled.getAsDouble())
-				? new KeyDomain(sampled.getAsDouble(), false) : UNKNOWN_DOMAIN;
+				? new KeyDomain(sampled.getAsDouble(), false)
+				: UNKNOWN_DOMAIN;
 	}
 
 	private record KeyDomain(double keys, boolean exact) {
