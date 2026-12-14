@@ -86,6 +86,25 @@ class LmdbNativeCostVectorsTest {
 	}
 
 	@Test
+	void unknownPrefixCardinalityStillPricesKnownSuffixOperators() {
+		RowState row = row(1_000L);
+		ValuesPlan suffix = new ValuesPlan(new ValuesRow[] {
+				new ValuesRow(new int[] { 0 }, new long[] { 1L }),
+				new ValuesRow(new int[] { 0 }, new long[] { 2L }) });
+		SlotPlan[] children = { UNPRICED, suffix };
+		MultiJoinPlan join = new MultiJoinPlan(children, new MaskedFilter[0]);
+
+		LmdbNativeCostVector chain = LmdbNativeCostVectors.chain(children, 2, row, 0L, Feature.BATCH_ROW);
+		LmdbNativeCostVector profile = LmdbNativePlanExecutionProfile.profile(join, row, 0L,
+				LmdbNativePlanExecutionProfile.Mode.BATCH);
+		for (LmdbNativeCostVector work : List.of(chain, profile)) {
+			assertThat(work.expected(Feature.SCANNED_ROW)).isEqualTo(500D);
+			assertThat(work.expected(Feature.BATCH_ROW)).isEqualTo(1_500D);
+			assertThat(work.high(Feature.BATCH_ROW)).isInfinite();
+		}
+	}
+
+	@Test
 	void aSliceCapsTheOutputEstimateEvenWhenItsInputWorkIsUnpriced() {
 		var unknown = new StatementPattern(new Var("s"), new Var("p"), new Var("o"));
 		var limited = new Slice(new Order(unknown), 3, 5);

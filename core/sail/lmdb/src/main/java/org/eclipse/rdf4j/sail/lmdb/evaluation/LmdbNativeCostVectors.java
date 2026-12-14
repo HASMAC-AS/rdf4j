@@ -601,12 +601,10 @@ final class LmdbNativeCostVectors {
 	static LmdbNativeCostVector probe(SlotPlan left, SlotPlan right, RowState row, long boundMask,
 			Feature rowFeature) {
 		LmdbNativeCostVector leftVector = plan(left, row, boundMask, rowFeature);
-		double leftRows = rows(left, row, boundMask);
-		if (Double.isNaN(leftRows)) {
-			return leftVector.plus(sweep(row, rowFeature));
-		}
+		LmdbNativeWork.RowBounds bounds = rowBounds(left, row, boundMask);
+		double leftRows = expectedRows(rows(left, row, boundMask), bounds, row);
 		LmdbNativeCostVector rightVector = plan(right, row, boundMask | left.producedMask(), rowFeature);
-		return leftVector.plus(repeated(rightVector, leftRows, rowBounds(left, row, boundMask)));
+		return leftVector.plus(repeated(rightVector, leftRows, bounds));
 	}
 
 	/**
@@ -625,6 +623,15 @@ final class LmdbNativeCostVectors {
 		return leftVector.plus(expectationOnly(repeated(rightVector, leftRows, rowBounds(left, row, boundMask))));
 	}
 
+	/** A missing cardinality estimate must not discard the remaining operators or their proven bounds. */
+	static double expectedRows(double estimate, LmdbNativeWork.RowBounds bounds, RowState row) {
+		if (Double.isFinite(estimate)) {
+			return estimate;
+		}
+		double fallback = perRow(Feature.SCANNED_ROW, Double.NaN, row).expected(Feature.SCANNED_ROW);
+		return Math.max(bounds.low(), Math.min(bounds.high(), fallback));
+	}
+
 	/** A nested-loop chain: each child is probed once per row of the prefix before it. */
 	static LmdbNativeCostVector chain(SlotPlan[] children, int length, RowState row, long boundMask,
 			Feature rowFeature) {
@@ -635,16 +642,9 @@ final class LmdbNativeCostVectors {
 		for (int i = 0; i < length; i++) {
 			LmdbNativeCostVector child = plan(children[i], row, mask, rowFeature);
 			total = total.plus(repeated(child, prefixRows, prefixBounds));
-			double childRows = rows(children[i], row, mask);
-			if (Double.isNaN(childRows)) {
-				// this child is already priced (as a sweep when unpriceable); every later child loses its
-				// multiplier and degrades to one sweep per prefix row
-				for (int j = i + 1; j < length; j++) {
-					total = total.plus(repeated(sweep(row, rowFeature), prefixRows, prefixBounds));
-				}
-				return total;
-			}
-			prefixBounds = productBounds(prefixBounds, rowBounds(children[i], row, mask));
+			LmdbNativeWork.RowBounds childBounds = rowBounds(children[i], row, mask);
+			double childRows = expectedRows(rows(children[i], row, mask), childBounds, row);
+			prefixBounds = productBounds(prefixBounds, childBounds);
 			prefixRows = Math.min(Double.MAX_VALUE, prefixRows * childRows);
 			mask |= children[i].producedMask();
 		}

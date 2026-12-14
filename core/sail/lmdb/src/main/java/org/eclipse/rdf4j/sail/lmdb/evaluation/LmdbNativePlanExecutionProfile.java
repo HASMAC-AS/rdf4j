@@ -423,15 +423,9 @@ final class LmdbNativePlanExecutionProfile {
 		for (int i = 0; i < ordered.order.length; i++) {
 			SlotPlan child = ordered.order[i];
 			total = total.plus(child(child, mask, assuredMask, prefixRows, prefixBounds));
-			double childRows = rows(child, mask);
-			if (Double.isNaN(childRows)) {
-				for (int j = i + 1; j < ordered.order.length; j++) {
-					total = total.plus(LmdbNativeCostVectors.repeated(sweep(), prefixRows, prefixBounds));
-				}
-				return total;
-			}
-			prefixBounds = LmdbNativeCostVectors.productBounds(prefixBounds,
-					LmdbNativeCostVectors.rowBounds(child, row, mask));
+			LmdbNativeWork.RowBounds childBounds = LmdbNativeCostVectors.rowBounds(child, row, mask);
+			double childRows = LmdbNativeCostVectors.expectedRows(rows(child, mask), childBounds, row);
+			prefixBounds = LmdbNativeCostVectors.productBounds(prefixBounds, childBounds);
 			prefixRows = multiply(prefixRows, childRows);
 			assuredMask = assuredAfter(child, mask, assuredMask);
 			mask |= child.producedMask();
