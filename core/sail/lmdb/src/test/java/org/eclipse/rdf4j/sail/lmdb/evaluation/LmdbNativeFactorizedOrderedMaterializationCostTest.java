@@ -51,9 +51,29 @@ class LmdbNativeFactorizedOrderedMaterializationCostTest {
 		assertThat(quote.expected(Feature.BRANCH_OPEN)).isEqualTo(6D);
 	}
 
+	@Test
+	void aRejectedTailCannotProveThatAnExactPrefixWillBePacked() {
+		RowState row = row(new StatsSource(100_000L).predicate(2L, 0D, 0L));
+		try {
+			ValuesPlan values = new ValuesPlan(new ValuesRow[] {
+					new ValuesRow(new int[] { 0 }, new long[] { 1L }) });
+			SlotPlan[] order = { values, edge(0, 2L, 2, 0D) };
+			LmdbNativeCostVector quote = LmdbNativeCostVectors.orderedFactorized(order, 1,
+					new LmdbNativeCostVectors.BranchRole[] { LmdbNativeCostVectors.BranchRole.ENUM },
+					Double.NaN, row, 0L, Long.MAX_VALUE, 0D);
+			// The exact VALUES row is produced, but no sort record is packed when its branch rejects it.
+			assertThat(quote.low(Feature.BATCH_ROW)).isEqualTo(1D);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
 
-
-
+	@Test
+	void aSmallTopKAlsoSortsItsRetainedRows() {
+		LmdbNativeCostVector quote = quote(2L, false);
+		// Six heap admissions/comparisons, then sorting the two retained prefix records for emission.
+		assertThat(quote.expected(Feature.SORT_N_LOG2_N)).isEqualTo(8D);
+	}
 
 	private static LmdbNativeCostVector quote(long emitCap, boolean resident) {
 		StatsSource source = new StatsSource(100_000L).predicate(1L, 3D, 2L).predicate(2L, 100D, 2L)

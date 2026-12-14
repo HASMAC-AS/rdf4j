@@ -782,6 +782,17 @@ final class LmdbNativeCostVectors {
 		double sortUnits = multiply(prefixRows, Math.log(Math.max(2D, bound)) / Math.log(2D));
 		double sortHigh = LmdbNativeCostVector.upperMultiply(prefixBounds.high(),
 				Math.log(Math.max(2D, emitCap == Long.MAX_VALUE ? prefixBounds.high() : emitCap)) / Math.log(2D));
+		LmdbNativeCostVector retainedSort = LmdbNativeCostVector.zero();
+		if (emitCap != Long.MAX_VALUE) {
+			// Heap admission does not put the retained records in result order. trySortedOrder performs
+			// a second sort over at most K retained prefixes before their factorized payloads expand.
+			double retained = Math.min(prefixRows, emitCap);
+			double retainedHigh = Math.min(prefixBounds.high(), emitCap);
+			retainedSort = boundedRows(Feature.SORT_N_LOG2_N,
+					multiply(retained, Math.log(Math.max(2D, retained)) / Math.log(2D)),
+					new LmdbNativeWork.RowBounds(0D, LmdbNativeCostVector.upperMultiply(retainedHigh,
+							Math.log(Math.max(2D, retainedHigh)) / Math.log(2D))));
+		}
 		long mask = boundMask;
 		for (int i = 0; i < prefixLength; i++) {
 			mask |= order[i].producedMask();
@@ -810,7 +821,8 @@ final class LmdbNativeCostVectors {
 		}
 		LmdbNativeWork.RowBounds outputBounds = new LmdbNativeWork.RowBounds(0D, outputHigh);
 		emitted = expectedRows(emitted, outputBounds, row);
-		return access.plus(payloadCopies).plus(boundedRows(Feature.BATCH_ROW, prefixRows, prefixBounds))
+		return access.plus(payloadCopies).plus(retainedSort)
+				.plus(boundedRows(Feature.BATCH_ROW, prefixRows, prefixBounds))
 				.plus(boundedRows(Feature.SORT_N_LOG2_N, sortUnits, new LmdbNativeWork.RowBounds(0D, sortHigh)))
 				.plus(boundedRows(Feature.GENERATED_ROW, emitted, outputBounds));
 	}

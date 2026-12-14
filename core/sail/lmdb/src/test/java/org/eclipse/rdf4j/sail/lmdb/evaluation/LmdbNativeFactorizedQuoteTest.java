@@ -311,7 +311,8 @@ class LmdbNativeFactorizedQuoteTest {
 	@Test
 	void anOrderedFactorizedTopKAdmitsIntoABoundedHeapAndExpandsOnlyTheLimit() {
 		LmdbNativeCostVector quote = orderedQuote(10L);
-		assertThat(quote.expected(Feature.SORT_N_LOG2_N)).isEqualTo(9_000D * (Math.log(10D) / Math.log(2D)));
+		double logK = Math.log(10D) / Math.log(2D);
+		assertThat(quote.expected(Feature.SORT_N_LOG2_N)).isEqualTo(9_000D * logK + 10D * logK);
 		assertThat(quote.expected(Feature.GENERATED_ROW)).isEqualTo(10D);
 		// Uniform arrival ranks copy payloads for the first ten rows and each later heap admission.
 		double admitted = 10D * (1D + Math.log(9_000D / 10D));
