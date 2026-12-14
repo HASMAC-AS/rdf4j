@@ -18,6 +18,7 @@ import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 
 import java.io.File;
@@ -26,6 +27,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -65,11 +67,14 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Finite positive planning estimates are expectations, not physical cardinality ceilings. The input estimates are
- * deliberately reduced after normal compilation; source metadata and every data read remain real. This is an
- * estimate-uncertainty contract, not a claim that the optimizer emits these particular estimates.
+ * deliberately reduced after normal compilation; exact per-predicate metadata is unavailable while the physical
+ * snapshot ceiling and every data read remain real. This is an estimate-uncertainty contract, not a claim that the
+ * optimizer emits these particular estimates.
  */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativePositiveEstimateHashQuoteTest {
+
+	private LmdbNativeHashTestPlans hashShape;
 
 	private static final String NATIVE = "rdf4j.lmdb.nativeQueryEngine.enabled";
 	private static final String ROUTE = LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED;
@@ -91,6 +96,8 @@ class LmdbNativePositiveEstimateHashQuoteTest {
 
 	@BeforeEach
 	void configure() throws Exception {
+		// This suite verifies the executed hash path; profitability has independent selection regressions.
+		hashShape = LmdbNativeHashTestPlans.forceKernel();
 		set(NATIVE, "true");
 		set(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, "false");
 		set(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, "true");
@@ -127,6 +134,10 @@ class LmdbNativePositiveEstimateHashQuoteTest {
 
 	@AfterEach
 	void restore() {
+		if (hashShape != null) {
+			hashShape.close();
+			hashShape = null;
+		}
 		LmdbNativeDispatchLoop.observeSelections(null);
 		try {
 			if (repository != null) {
@@ -229,7 +240,7 @@ class LmdbNativePositiveEstimateHashQuoteTest {
 				MultiJoinPlan join = (MultiJoinPlan) step.arg;
 				assertThat(join.children).hasSize(2);
 				LmdbNativeHashJoin.KernelHashPlan planned = LmdbNativeKernelLowering.preferredRowHashPlan(join, row);
-				assertThat(planned).as("the altered estimate must still admit the real physical hash shape")
+				assertThat(planned).as("the altered estimate retains the pinned legal physical hash shape")
 						.isNotNull();
 				assertThat(planned.build.p.constant).isEqualTo(counted.buildPredicate);
 				assertThat(planned.buildRowsEstimate).isEqualTo(BUILD_ROWS * estimateFraction);
@@ -377,7 +388,8 @@ class LmdbNativePositiveEstimateHashQuoteTest {
 	}
 
 	/**
-	 * Delegates every data/metadata operation to the actual snapshot and only observes the physical producer cursors.
+	 * Delegates the real physical snapshot and observes its producer cursors; exact per-predicate counts are withheld
+	 * so the injected input samples remain the only cardinality expectation.
 	 */
 	private static final class CountedSource {
 		final NativeLmdbQuerySource source;
@@ -390,6 +402,10 @@ class LmdbNativePositiveEstimateHashQuoteTest {
 			this.buildPredicate = buildPredicate;
 			this.probePredicate = probePredicate;
 			source = mockScanSource(NativeLmdbQuerySource.class, delegatesTo(actual));
+			// This fixture deliberately tests samples without exact per-predicate cardinality evidence. The
+			// captured whole-source ceiling and every executed record remain the real pinned snapshot.
+			doReturn(OptionalLong.empty()).when(source).exactPredicateCount(anyLong());
+			doReturn(OptionalLong.empty()).when(source).adjacencyKeyDomainCardinality(anyLong(), anyBoolean());
 			doAnswer(open -> {
 				NativeProbe realProbe = actual.newProbe();
 				probeHandles++;

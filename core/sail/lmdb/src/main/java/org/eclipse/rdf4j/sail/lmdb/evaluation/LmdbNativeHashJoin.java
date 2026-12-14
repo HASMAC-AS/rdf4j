@@ -396,9 +396,9 @@ final class LmdbNativeHashJoin {
 	}
 
 	/**
-	 * Quote the preferred physical hash pass, not the point estimates as exact counts. A build may be refused
-	 * before or during its sweep, and an empty completed build never drains the probe. Retain the cost of the
-	 * discarded build as well as the entire row-cursor retry in the ceiling.
+	 * Quote the preferred physical hash pass, not the point estimates as exact counts. A build may be refused before or
+	 * during its sweep, and an empty completed build never drains the probe. Retain the cost of the discarded build as
+	 * well as the entire row-cursor retry in the ceiling.
 	 */
 	static LmdbNativeCostQuote costQuote(MultiJoinPlan plan, PatternPlan probe, SlotPlan build, RowState row,
 			int capacity) {
@@ -429,7 +429,8 @@ final class LmdbNativeHashJoin {
 		// transport walks the duplicate pairs until a downstream consumer actually demands their payloads.
 		double emittedRows = retainGroups ? Math.min(probeRows, expectedMatches) : expectedMatches;
 		var emittedBounds = retainGroups
-				? new LmdbNativeWork.RowBounds(0D, Math.min(probeBounds.high(), matches.high())) : matches;
+				? new LmdbNativeWork.RowBounds(0D, Math.min(probeBounds.high(), matches.high()))
+				: matches;
 		int rowCap = Math.max(1, Integer.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS));
 		boolean expectedRefusal = buildRows > rowCap;
 		var buildAccess = build instanceof PatternPlan pattern
@@ -486,7 +487,8 @@ final class LmdbNativeHashJoin {
 			var probes = new LmdbNativeCostQuote.ChunkedWork(probeWork, probeRows, capacity)
 					.withBufferedConsumer(outputRows, outputBatch);
 			return new LmdbNativeCostQuote(startup, LmdbNativeCostVector.zero(), outputRows, false, false,
-					new LmdbNativeCostQuote.ChunkedWork(emission, emittedRows, outputBatch).withIndependentPhase(probes));
+					new LmdbNativeCostQuote.ChunkedWork(emission, emittedRows, outputBatch)
+							.withIndependentPhase(probes));
 		}
 		var quote = new LmdbNativeCostQuote(startup, probeWork.plus(emission), Double.NaN, false, false);
 		return matches.high() == 0D ? quote.withOutputRows(0D).withProvenEmptyOutput() : quote;
@@ -580,29 +582,15 @@ final class LmdbNativeHashJoin {
 	}
 
 	/**
-	 * Compare both legal serial kernel builds against the actual generated probe chain. Mandatory build work stays
-	 * in startup under a small consumer demand; source reads, filters, and output buffers use the same physical
-	 * vectors as the published quote. Parallel candidates separately price their replicated private tables.
+	 * Compare both legal serial kernel builds against the actual generated probe chain. Mandatory build work stays in
+	 * startup under a small consumer demand; source reads, filters, and output buffers use the same physical vectors as
+	 * the published quote. Parallel candidates separately price their replicated private tables.
 	 */
 	static KernelHashPlan tryPlanKernel(MultiJoinPlan multiJoin, PatternPlan left, PatternPlan right, RowState row) {
-		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true")) || row.source == null
-				|| row.encounterOrderRequired || left.hasRuntimeBoundSlot(row) || right.hasRuntimeBoundSlot(row)) {
+		List<KernelHashPlan> eligible = kernelPlans(left, right, row);
+		if (eligible.isEmpty()) {
 			return null;
 		}
-		long keyMask = left.producedMask() & right.producedMask() & ~row.boundMask();
-		int keyWidth = Long.bitCount(keyMask);
-		if (keyWidth == 0 || keyWidth > 4 || !safeContextKeys(left, right, keyMask)) {
-			return null;
-		}
-		double leftRows = expectedRows(left, row);
-		double rightRows = expectedRows(right, row);
-		int[] keySlots = slotsOf(keyMask);
-		int maxRows = Math.max(1, Integer.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS));
-		double scalarEstimate = Math.min(Double.MAX_VALUE, leftRows + rightRows);
-		Candidate leftBuild = new Candidate(right, left, keySlots, maxRows, scalarEstimate, leftRows);
-		Candidate rightBuild = new Candidate(left, right, keySlots, maxRows, scalarEstimate, rightRows);
-		List<Candidate> directions = buildBytes(leftBuild) <= buildBytes(rightBuild)
-				? List.of(leftBuild, rightBuild) : List.of(rightBuild, leftBuild);
 		double outputRows = LmdbNativeJoinCardinality.expectedRows(left, right, row, row.boundMask());
 		int fillRows = LmdbNativeKernelExecution.rowFillSize(SlotPlan.encounterOrderReplaySafe(multiJoin));
 		var feature = LmdbNativeCostVector.Feature.GENERATED_ROW;
@@ -610,14 +598,7 @@ final class LmdbNativeHashJoin {
 		List<LmdbNativeCandidate<KernelHashPlan>> choices = new ArrayList<>(3);
 		choices.add(LmdbNativeCandidate.of("irRows(chain)",
 				LmdbNativeKernelHashCostQuote.chainQuote(multiJoin, row, feature, outputRows, fillRows), () -> null));
-		for (Candidate direction : directions) {
-			if (expectedRows(direction.probe, row) < Long.getLong(MIN_ROWS_PROPERTY, 0L)
-					|| !preflightPossible(direction, true)
-					|| !LmdbNativeKernelLowering.hashBuildRangeCompatible((PatternPlan) direction.build)) {
-				continue;
-			}
-			KernelHashPlan plan = new KernelHashPlan(direction.probe, (PatternPlan) direction.build, keySlots,
-					maxRows, direction.buildRowsEstimate);
+		for (KernelHashPlan plan : eligible) {
 			var quote = LmdbNativeKernelHashCostQuote.quote(multiJoin, plan, row, feature, outputRows, fillRows);
 			if (quote != null) {
 				plans.add(plan);
@@ -629,9 +610,43 @@ final class LmdbNativeHashJoin {
 		return winner <= 0 ? null : plans.get(winner - 1);
 	}
 
+	/** Legal build orientations before profitability; lowering still applies its supported-pattern guards. */
+	static List<KernelHashPlan> kernelPlans(PatternPlan left, PatternPlan right, RowState row) {
+		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true")) || row.source == null
+				|| row.encounterOrderRequired || left.hasRuntimeBoundSlot(row) || right.hasRuntimeBoundSlot(row)) {
+			return List.of();
+		}
+		long keyMask = left.producedMask() & right.producedMask() & ~row.boundMask();
+		int keyWidth = Long.bitCount(keyMask);
+		if (keyWidth == 0 || keyWidth > 4 || !safeContextKeys(left, right, keyMask)) {
+			return List.of();
+		}
+		double leftRows = expectedRows(left, row);
+		double rightRows = expectedRows(right, row);
+		int[] keySlots = slotsOf(keyMask);
+		int maxRows = Math.max(1, Integer.getInteger(MAX_BUILD_ROWS_PROPERTY, DEFAULT_MAX_BUILD_ROWS));
+		double scalarEstimate = Math.min(Double.MAX_VALUE, leftRows + rightRows);
+		Candidate leftBuild = new Candidate(right, left, keySlots, maxRows, scalarEstimate, leftRows);
+		Candidate rightBuild = new Candidate(left, right, keySlots, maxRows, scalarEstimate, rightRows);
+		List<Candidate> directions = buildBytes(leftBuild) <= buildBytes(rightBuild)
+				? List.of(leftBuild, rightBuild)
+				: List.of(rightBuild, leftBuild);
+		List<KernelHashPlan> plans = new ArrayList<>(2);
+		for (Candidate direction : directions) {
+			if (expectedRows(direction.probe, row) < Long.getLong(MIN_ROWS_PROPERTY, 0L)
+					|| !preflightPossible(direction, true)
+					|| !LmdbNativeKernelLowering.hashBuildRangeCompatible((PatternPlan) direction.build)) {
+				continue;
+			}
+			plans.add(new KernelHashPlan(direction.probe, (PatternPlan) direction.build, keySlots, maxRows,
+					direction.buildRowsEstimate));
+		}
+		return List.copyOf(plans);
+	}
+
 	/**
-	 * Knowing every SPO field is not the same as having an index on those fields. Preserve the actual access
-	 * route (including residual scans, sources and graph multiplicity) when its profile is available.
+	 * Knowing every SPO field is not the same as having an index on those fields. Preserve the actual access route
+	 * (including residual scans, sources and graph multiplicity) when its profile is available.
 	 */
 	static double membershipExpectedWork(PatternPlan pattern, RowState row, long mask) {
 		if (pattern.knownEmptyProbe(row, mask)) {
@@ -645,7 +660,6 @@ final class LmdbNativeHashJoin {
 	private static int membershipScans(PatternPlan pattern) {
 		return pattern.contexts.isFixed() ? Math.max(1, pattern.contexts.ids.length) : 1;
 	}
-
 
 	/** The kernel lowering's slice of a hash-favored two-pattern plan (M8). */
 	static final class KernelHashPlan {

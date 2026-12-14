@@ -18,6 +18,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 
 import java.io.File;
@@ -26,6 +27,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -63,10 +65,13 @@ import org.junit.jupiter.api.parallel.Resources;
 
 /**
  * A rejected hash build can reopen an LMDB run scan for every real prefix row. Finite sampled prefix estimates do not
- * bound those retries. Only estimates and view availability change; all records and metadata remain real.
+ * bound those retries. Estimates and view availability change, exact per-predicate counts are unavailable, and the
+ * physical snapshot ceiling and every scanned record remain real.
  */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeHashScanFallbackBoundTest {
+
+	private LmdbNativeHashTestPlans hashShape;
 
 	private static final String NATIVE = "rdf4j.lmdb.nativeQueryEngine.enabled";
 	private static final String ROUTE = LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED;
@@ -90,6 +95,8 @@ class LmdbNativeHashScanFallbackBoundTest {
 
 	@BeforeEach
 	void configure() throws Exception {
+		// This suite verifies the executed hash path; profitability has independent selection regressions.
+		hashShape = LmdbNativeHashTestPlans.forceKernel();
 		set(NATIVE, "true");
 		set(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, "false");
 		set(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, "true");
@@ -130,6 +137,10 @@ class LmdbNativeHashScanFallbackBoundTest {
 
 	@AfterEach
 	void restore() {
+		if (hashShape != null) {
+			hashShape.close();
+			hashShape = null;
+		}
 		LmdbNativeDispatchLoop.observeSelections(null);
 		try {
 			if (repository != null) {
@@ -219,7 +230,7 @@ class LmdbNativeHashScanFallbackBoundTest {
 				assertThat(LmdbNativeAggregateCompiler.initializeRow(row, row.base, row.source, row.layout)).isTrue();
 				MultiJoinPlan join = (MultiJoinPlan) step.arg;
 				LmdbNativeHashJoin.KernelHashPlan planned = LmdbNativeKernelLowering.preferredRowHashPlan(join, row);
-				assertThat(planned).as("positive sampled inputs still admit the preferred real hash plan").isNotNull();
+				assertThat(planned).as("positive sampled inputs retain the pinned legal hash plan").isNotNull();
 				assertThat(planned.build.p.constant).isEqualTo(counted.buildPredicate);
 				assertThat(planned.buildRowsEstimate).isEqualTo(BUILD_ROWS * estimateFraction);
 				SlotPlan[] order = join.derivedPlanForLowering(row, 0L).order;
@@ -299,7 +310,9 @@ class LmdbNativeHashScanFallbackBoundTest {
 			assertThat(counted.probeScanned).as("every real prefix row reopens the complete nonempty run")
 					.isGreaterThanOrEqualTo((long) BUILD_ROWS * PROBE_ROWS);
 			LmdbNativeCostVector features = selected.getFirst().features();
-			assertThat(features.expected(Feature.HASH_BUILD_ROW)).isEqualTo(BUILD_ROWS * estimateFraction);
+			assertThat(features.expected(Feature.HASH_BUILD_ROW))
+					.as("only accepted table rows are hashed; source rows prefetched beyond the cap are separate work")
+					.isEqualTo(Math.min(BUILD_ROWS * estimateFraction, BUILD_ROWS / 2D));
 			long actualScanned = counted.buildScanned + counted.probeScanned;
 			System.out.printf("hash retry fraction=%.2f prefix=%d childOpens=%d rawScanned=%d quoteHigh=%.3f%n",
 					estimateFraction, counted.buildReturned, counted.probeOpens, actualScanned,
@@ -370,8 +383,9 @@ class LmdbNativeHashScanFallbackBoundTest {
 	}
 
 	/**
-	 * Keep all metadata real, refuse the build's executable adjacency view, and serve the resulting ordinary probe
-	 * opens from the actual LMDB index. This is a supported bind-refusal source, not fabricated scan records.
+	 * Retain the real physical snapshot ceiling, withhold exact per-predicate counts, refuse the build's executable
+	 * adjacency view, and serve the resulting ordinary probe opens from the actual LMDB index. This is a supported
+	 * bind-refusal source, not fabricated scan records.
 	 */
 	private static final class CountedSource {
 		final NativeLmdbQuerySource source;
@@ -383,6 +397,10 @@ class LmdbNativeHashScanFallbackBoundTest {
 			this.buildPredicate = buildPredicate;
 			this.probePredicate = probePredicate;
 			source = mockScanSource(NativeLmdbQuerySource.class, delegatesTo(actual));
+			// This fixture deliberately tests samples without exact per-predicate cardinality evidence. The
+			// captured whole-source ceiling and every executed record remain the real pinned snapshot.
+			doReturn(OptionalLong.empty()).when(source).exactPredicateCount(anyLong());
+			doReturn(OptionalLong.empty()).when(source).adjacencyKeyDomainCardinality(anyLong(), anyBoolean());
 			doAnswer(open -> {
 				NativeProbe realProbe = actual.newProbe();
 				probeHandles++;

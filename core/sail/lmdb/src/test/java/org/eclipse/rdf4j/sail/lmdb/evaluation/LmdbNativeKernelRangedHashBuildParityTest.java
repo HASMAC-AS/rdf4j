@@ -53,6 +53,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeKernelRangedHashBuildParityTest {
 
+	private LmdbNativeHashTestPlans hashShape;
+
 	private static final String NATIVE = "rdf4j.lmdb.nativeQueryEngine.enabled";
 	private static final String NS = "urn:ranged-kernel-hash:";
 	private static final int ROWS = 1024;
@@ -68,6 +70,8 @@ class LmdbNativeKernelRangedHashBuildParityTest {
 
 	@BeforeEach
 	void configure() throws Exception {
+		// This suite verifies the executed hash path; profitability has independent selection regressions.
+		hashShape = LmdbNativeHashTestPlans.forceKernel();
 		set(NATIVE, "true");
 		set(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, "true");
 		set(LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, "true");
@@ -108,6 +112,10 @@ class LmdbNativeKernelRangedHashBuildParityTest {
 
 	@AfterEach
 	void restore() {
+		if (hashShape != null) {
+			hashShape.close();
+			hashShape = null;
+		}
 		LmdbNativeDispatchLoop.observeSelections(null);
 		try {
 			if (repository != null) {

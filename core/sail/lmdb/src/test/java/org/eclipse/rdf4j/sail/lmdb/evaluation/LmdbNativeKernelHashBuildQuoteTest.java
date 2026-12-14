@@ -66,6 +66,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeKernelHashBuildQuoteTest {
 
+	private LmdbNativeHashTestPlans hashShape;
+
 	private static final String NATIVE = "rdf4j.lmdb.nativeQueryEngine.enabled";
 	private static final String ROUTE = LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED;
 	private static final String NS = "urn:kernel-hash-build:";
@@ -86,6 +88,8 @@ class LmdbNativeKernelHashBuildQuoteTest {
 
 	@BeforeEach
 	void configure() throws Exception {
+		// This suite verifies the executed hash path; profitability has independent selection regressions.
+		hashShape = LmdbNativeHashTestPlans.forceKernel();
 		set(NATIVE, "true");
 		set(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, "false");
 		set(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, "true");
@@ -122,6 +126,10 @@ class LmdbNativeKernelHashBuildQuoteTest {
 
 	@AfterEach
 	void restore() {
+		if (hashShape != null) {
+			hashShape.close();
+			hashShape = null;
+		}
 		LmdbNativeDispatchLoop.observeSelections(null);
 		try {
 			if (repository != null) {
@@ -167,7 +175,7 @@ class LmdbNativeKernelHashBuildQuoteTest {
 				assertThat(LmdbNativeAggregateCompiler.initializeRow(row, row.base, row.source, row.layout)).isTrue();
 				assertThat(step.arg).isInstanceOf(MultiJoinPlan.class);
 				assertThat(LmdbNativeKernelLowering.preferredRowHashPlan((MultiJoinPlan) step.arg, row))
-						.as("the original uncorrelated join is a preferred hash plan")
+						.as("the uncorrelated fixture retains its pinned legal hash plan")
 						.isNotNull();
 				var lowered = LmdbNativeKernelLowering.lowerRows(step.arg, row, optimized.expression(), true);
 				assertThat(lowered).isNotNull();

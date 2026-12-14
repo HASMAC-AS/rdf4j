@@ -69,6 +69,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeParallelHashProbeOpenQuoteTest {
 
+	private LmdbNativeHashTestPlans hashShape;
+
 	private static final String NATIVE = "rdf4j.lmdb.nativeQueryEngine.enabled";
 	private static final String ROUTE = LmdbNativeAttemptMetrics.PATH_IR_KERNEL_PARALLEL_INTERPRETED;
 	private static final String NS = "urn:parallel-hash-probe-open:";
@@ -89,6 +91,8 @@ class LmdbNativeParallelHashProbeOpenQuoteTest {
 
 	@BeforeEach
 	void configure() throws Exception {
+		// This suite verifies the executed hash path; profitability has independent selection regressions.
+		hashShape = LmdbNativeHashTestPlans.forceKernel();
 		set(NATIVE, "true");
 		set(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, "false");
 		set(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, "true");
@@ -129,6 +133,10 @@ class LmdbNativeParallelHashProbeOpenQuoteTest {
 
 	@AfterEach
 	void restore() {
+		if (hashShape != null) {
+			hashShape.close();
+			hashShape = null;
+		}
 		LmdbNativeDispatchLoop.observeSelections(null);
 		try {
 			if (repository != null) {
