@@ -217,6 +217,38 @@ class LmdbNativeHashJoinCostCompletenessTest {
 	}
 
 	@Test
+	void genericEncounterOrderDisablesBatchHashReordering() throws Exception {
+		Fixture fixture = fixture(20_000D, 5_000D, false);
+		fixture.row.encounterOrderRequired = true;
+		try (var proposal = LmdbNativeHashJoin.propose(fixture.join, fixture.row, 8)) {
+			assertThat(proposal).as("hash orientation and duplicate chains do not replay generic source order")
+					.isNull();
+		}
+		try (var direct = LmdbNativeHashJoin.tryOpen(fixture.join, fixture.row, 8)) {
+			assertThat(direct).isNull();
+		}
+	}
+
+	@Test
+	void genericEncounterOrderDisablesBushyHashReordering() throws Exception {
+		Fixture fixture = fixture(50_000D, 5_000D, false);
+		fixture.row.encounterOrderRequired = true;
+		SlotPlan build = new FilterPlan(fixture.right, ignored -> true, fixture.right.producedMask());
+		try (BatchCursor cursor = LmdbNativeHashJoin.tryOpenBushy(new JoinPlan(fixture.left, build), fixture.row, 8)) {
+			assertThat(cursor).as("the bushy table reverses encounter order within duplicate chains").isNull();
+		}
+	}
+
+	@Test
+	void genericEncounterOrderDisablesKernelHashReordering() {
+		Fixture fixture = fixture(5_000D, 10_000D, false);
+		fixture.row.encounterOrderRequired = true;
+		assertThat(LmdbNativeHashJoin.tryPlanKernel(fixture.join, fixture.left, fixture.right, fixture.row))
+				.as("a generated table does not retain the ordinary source order")
+				.isNull();
+	}
+
+	@Test
 	void anUnrelatedEntryBindingKeepsTheKernelHashQuote() {
 		Fixture fixture = fixture(100D, 1_000D, false);
 		assertThat(fixture.row.bind(3, 99L)).isTrue();

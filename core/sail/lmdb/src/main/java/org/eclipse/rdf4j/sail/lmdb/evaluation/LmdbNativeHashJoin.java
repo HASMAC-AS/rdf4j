@@ -176,6 +176,9 @@ final class LmdbNativeHashJoin {
 	}
 
 	private static Candidate tryPlanBushy(JoinPlan plan, RowState row) {
+		if (row.encounterOrderRequired) {
+			return reject(row, "encounter-order");
+		}
 		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"))
 				|| !Boolean.parseBoolean(System.getProperty(BUSHY_BUILD_PROPERTY, "true"))) {
 			return reject(row, "bushy-disabled");
@@ -454,6 +457,9 @@ final class LmdbNativeHashJoin {
 	}
 
 	private static Candidate candidate(MultiJoinPlan plan, RowState row) {
+		if (row.encounterOrderRequired) {
+			return reject(row, "encounter-order");
+		}
 		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"))) {
 			return reject(row, "disabled");
 		}
@@ -514,7 +520,7 @@ final class LmdbNativeHashJoin {
 	 */
 	static KernelHashPlan tryPlanKernel(MultiJoinPlan multiJoin, PatternPlan left, PatternPlan right, RowState row) {
 		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true")) || row.source == null
-				|| left.hasRuntimeBoundSlot(row) || right.hasRuntimeBoundSlot(row)) {
+				|| row.encounterOrderRequired || left.hasRuntimeBoundSlot(row) || right.hasRuntimeBoundSlot(row)) {
 			return null;
 		}
 		long keyMask = left.producedMask() & right.producedMask() & ~row.boundMask();
