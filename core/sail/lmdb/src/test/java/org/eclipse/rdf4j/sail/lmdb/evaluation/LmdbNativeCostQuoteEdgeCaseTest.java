@@ -177,6 +177,18 @@ class LmdbNativeCostQuoteEdgeCaseTest {
 		assertThat(quote.forSlice(1D).expected(Feature.HASH_BUILD_ROW)).isEqualTo(3D);
 	}
 
+	@Test
+	void aBoundMembershipProbeWithoutAPhysicalPrefixIsNotASingleSeek() {
+		RowState row = LmdbNativeCostVectorsTest.row(100L);
+		int[][] prefixes = new int[StatementOrder.values().length + 1][16];
+		var profile = new NativeLmdbQuerySource.IndexAccessProfile(100L, 1, prefixes, false,
+				-1L, -1L, -1L);
+		var membership = new PatternPlan(Term.slot(0), Term.constant(10L), Term.constant(20L), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, null, "", null, 100D, profile);
+		assertThat(LmdbNativeHashJoin.membershipExpectedWork(membership, row, 1L))
+				.isGreaterThanOrEqualTo(LmdbNativeWork.SEEK + 100D);
+	}
+
 	private static PatternPlan pattern(ContextConstraint contexts) {
 		int[][] prefixes = new int[StatementOrder.values().length + 1][16];
 		for (int[] row : prefixes) {

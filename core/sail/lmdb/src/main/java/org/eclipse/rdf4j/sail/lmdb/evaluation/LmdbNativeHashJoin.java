@@ -268,10 +268,13 @@ final class LmdbNativeHashJoin {
 
 		// The fallback is a row cursor converted into batches. Its filters, like the successful hash path's
 		// filters, are applied outside the raw batch cursor, so do not charge them twice.
-		var unfiltered = new MultiJoinPlan(plan.children, new MaskedFilter[0]);
+		var unfiltered = plan.filters.length == 0 ? plan : new MultiJoinPlan(plan.children, new MaskedFilter[0]);
 		var retry = LmdbNativePlanExecutionProfile.profile(unfiltered, row, mask,
 				LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL)
 				.plus(LmdbNativeCostVectors.boundedRows(batchRow, expectedMatches, matches));
+		if (buildBounds.low() == 0D) {
+			producer = alternativeBounds(producer, LmdbNativeCostVector.zero());
+		}
 		producer = alternativeBounds(producer, retry);
 		startup = alternativeBounds(startup, LmdbNativeCostVector.zero());
 
@@ -424,8 +427,8 @@ final class LmdbNativeHashJoin {
 	/**
 	 * The derived-order probe-chain expected work, or NaN unless every link is priceable from source statistics: a
 	 * finite uncorrelated static estimate, a sampled mean fan-out once earlier links bind one end of a constant
-	 * predicate, or a fully-keyed membership probe (every physical field constant or bound by earlier links) that costs
-	 * one index seek per incoming row and emits at most one row per seek. This is an expected-cost comparison only; it
+	 * predicate, or a logically fully-keyed membership probe (every SPO field constant or bound by earlier links).
+	 * Its physical access profile prices a covered seek or a residual walk, not automatically one seek. This is an expected-cost comparison only; it
 	 * does not narrow the conservative work interval. Structural pseudo-cardinality is deliberately excluded, and an
 	 * unpriceable chain declines hash admission instead of falling back to a separate coarse cross-product heuristic.
 	 */
@@ -444,7 +447,7 @@ final class LmdbNativeHashJoin {
 				linkWork = LmdbNativeWork.expectedWork(pattern, row, mask);
 				linkRows = pattern.workRowsForBoundMask(mask, row.source);
 			} else if (isMembershipProbe(pattern, mask)) {
-				linkWork = LmdbNativeWork.SEEK * membershipScans(pattern);
+				linkWork = membershipExpectedWork(pattern, row, mask);
 				linkRows = 1D;
 			} else {
 				return Double.NaN;
@@ -469,6 +472,19 @@ final class LmdbNativeHashJoin {
 		return pattern.range == null && termKnown(pattern.s, mask) && termKnown(pattern.p, mask)
 				&& termKnown(pattern.o, mask) && (pattern.c.isConstant() || !pattern.c.hasSlot()
 						|| termKnown(pattern.c, mask));
+	}
+
+	/**
+	 * Knowing every SPO field is not the same as having an index on those fields. Preserve the actual access
+	 * route (including residual scans, sources and graph multiplicity) when its profile is available.
+	 */
+	static double membershipExpectedWork(PatternPlan pattern, RowState row, long mask) {
+		if (pattern.knownEmptyProbe(row, mask)) {
+			return 0D;
+		}
+		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(pattern, row.source);
+		return facts == null ? LmdbNativeWork.SEEK * membershipScans(pattern)
+				: facts.quote(pattern.physicalMask(mask)).expected();
 	}
 
 	private static int membershipScans(PatternPlan pattern) {
