@@ -195,8 +195,11 @@ record LmdbNativeWork(double low, double high) {
 	 * join chain.
 	 */
 	static double rowsOut(SlotPlan plan, RowState row, long boundMask) {
-		if (plan instanceof PatternPlan) {
-			double rows = ((PatternPlan) plan).workRowsForBoundMask(boundMask, row == null ? null : row.source);
+		if (plan instanceof PatternPlan pattern) {
+			if (pattern.knownEmptyProbe(row, boundMask)) {
+				return 0D;
+			}
+			double rows = pattern.workRowsForBoundMask(boundMask, row == null ? null : row.source);
 			return Double.isFinite(rows) && rows >= 0D ? rows : Double.NaN;
 		}
 		// The two terminal plans have exactly known cardinalities that SlotPlan.estimate does not report, because

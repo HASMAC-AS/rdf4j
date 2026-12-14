@@ -88,7 +88,7 @@ class LmdbNativeCostQuoteEdgeCaseTest {
 		LmdbNativeCostVector vector = LmdbNativeCostVectors.pattern(pattern, LmdbNativeCostVectorsTest.row(100L),
 				1L << 2);
 		assertThat(vector.expected(Feature.INDEX_SEEK)).isEqualTo(1D);
-		assertThat(vector.low(Feature.INDEX_SEEK)).isEqualTo(1D);
+		assertThat(vector.low(Feature.INDEX_SEEK)).isZero();
 		assertThat(vector.high(Feature.INDEX_SEEK)).isEqualTo(3D);
 	}
 
@@ -114,6 +114,22 @@ class LmdbNativeCostQuoteEdgeCaseTest {
 		assertThat(vector.expected(Feature.INDEX_SEEK)).isEqualTo(1D);
 		assertThat(vector.low(Feature.INDEX_SEEK)).isZero();
 		assertThat(vector.high(Feature.INDEX_SEEK)).isEqualTo(2D);
+	}
+
+	@Test
+	void aProvenEmptyGraphProbeHasNoBackingIndexWorkOrOutput() {
+		PatternPlan empty = pattern(new ContextConstraint(new long[0]));
+		assertThat(LmdbNativeCostVectors.plan(empty, null, 0L, Feature.BATCH_ROW).isZero()).isTrue();
+
+		RowState row = LmdbNativeCostVectorsTest.row(100L);
+		row.bind(0, 99L);
+		PatternPlan graph = new PatternPlan(Term.constant(1L), Term.constant(2L), Term.constant(3L),
+				Term.slot(0), new ContextConstraint(new long[] { 41L, 42L }), true, null, "", null,
+				100D, empty.accessProfile);
+		assertThat(LmdbNativeWork.rowsOut(graph, row, 1L)).isZero();
+		assertThat(LmdbNativeCostVectors.rowBounds(graph, row, 1L)).isEqualTo(LmdbNativeWork.RowBounds.ZERO);
+		assertThat(LmdbNativeCostVectors.plan(graph, row, 1L, Feature.BATCH_ROW).isZero()).isTrue();
+		assertThat(graph.estimateWork(row, 1L)).isEqualTo(LmdbNativeWork.ZERO);
 	}
 
 	@Test

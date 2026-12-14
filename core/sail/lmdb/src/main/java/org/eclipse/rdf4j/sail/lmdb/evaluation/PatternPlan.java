@@ -510,21 +510,20 @@ final class PatternPlan implements SlotPlan {
 
 	@Override
 	public LmdbNativeWork estimateWork(RowState row, long boundMask) {
-		if (contexts.isEmpty() || hasKnownSyntheticProbe(row, boundMask)) {
+		if (knownEmptyProbe(row, boundMask)) {
 			return LmdbNativeWork.ZERO;
 		}
 		// Source work and output cardinality are different: bindings after an index prefix are residual filters and
 		// may require visiting the entire prefix range. The profile was captured at compilation, so costing a nested
 		// probe does not perform LMDB I/O or consult a fabricated value for its hypothetical bound slots.
-		boolean hypotheticalSynthetic = row != null && row.source instanceof SyntheticValueSource
-				&& (producedMask & boundMask & ~row.boundMask()) != 0L;
+		boolean possiblyEmpty = mayRejectBeforeOpen(row, boundMask);
 		double rows = workRowsForBoundMask(boundMask, row == null ? null : row.source);
 		if (row == null) {
 			return Double.isFinite(rows) && rows >= 0D ? LmdbNativeWork.exact(LmdbNativeWork.SEEK + rows)
 					: LmdbNativeWork.atLeast(LmdbNativeWork.SEEK);
 		}
 		if (accessProfile == null) {
-			return LmdbNativeWork.atLeast(hypotheticalSynthetic ? 0D : LmdbNativeWork.SEEK);
+			return LmdbNativeWork.atLeast(possiblyEmpty ? 0D : LmdbNativeWork.SEEK);
 		}
 		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(this, row.source);
 		int mask = physicalMask(boundMask);
@@ -539,8 +538,8 @@ final class PatternPlan implements SlotPlan {
 		int subset = varying;
 		while (true) {
 			LmdbNativeWork alternative = facts.quote((mask & ~varying) | subset).combined();
-			if (hypotheticalSynthetic) {
-				// a hypothetical synthetic binding can make the probe empty before the source is opened
+			if (possiblyEmpty) {
+				// a hypothetical binding can make the probe empty before the source is opened
 				alternative = LmdbNativeWork.between(0D, alternative.high());
 			}
 			low = Math.min(low, alternative.low());
@@ -563,6 +562,29 @@ final class PatternPlan implements SlotPlan {
 				| (termKnown(o, boundMask) ? 4 : 0) | (termKnown(c, boundMask) ? 8 : 0);
 	}
 
+	/** The entry binding and dataset can prove that opening this pattern will touch no backing index. */
+	boolean knownEmptyProbe(RowState row, long boundMask) {
+		if (contexts.isEmpty() || hasKnownSyntheticProbe(row, boundMask)) {
+			return true;
+		}
+		long context = c.isConstant() ? c.constant
+				: row != null && c.hasSlot() && (boundMask & row.boundMask() & (1L << c.slot)) != 0L
+						? c.lookup(row.slots)
+						: UNKNOWN;
+		return context != UNKNOWN
+				&& (namedContextScope && context == NULL_CONTEXT_ID || contexts.isFixed() && !contexts.contains(context));
+	}
+
+	/** A hypothetical graph or synthetic binding can reject a probe before touching its physical source. */
+	boolean mayRejectBeforeOpen(RowState row, long boundMask) {
+		if (row == null) {
+			return false;
+		}
+		long hypothetical = boundMask & ~row.boundMask();
+		return row.source instanceof SyntheticValueSource && (producedMask & hypothetical) != 0L
+				|| c.hasSlot() && (hypothetical & (1L << c.slot)) != 0L && (namedContextScope || contexts.isFixed());
+	}
+
 	/** A concrete synthetic term makes this exact probe empty before the backing source is opened. */
 	private boolean hasKnownSyntheticProbe(RowState row, long boundMask) {
 		if (row == null || !(row.source instanceof SyntheticValueSource source)) {
@@ -579,7 +601,7 @@ final class PatternPlan implements SlotPlan {
 
 	/** Conservative output bounds for a complete open, independent of sampled result-size estimates. */
 	LmdbNativeWork.RowBounds rowBounds(RowState row, long boundMask) {
-		if (contexts.isEmpty() || hasKnownSyntheticProbe(row, boundMask)) {
+		if (knownEmptyProbe(row, boundMask)) {
 			return LmdbNativeWork.RowBounds.ZERO;
 		}
 		if (accessProfile == null) {
