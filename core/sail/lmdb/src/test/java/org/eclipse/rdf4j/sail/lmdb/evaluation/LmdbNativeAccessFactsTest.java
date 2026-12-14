@@ -209,6 +209,21 @@ class LmdbNativeAccessFactsTest {
 		}
 	}
 
+	@Test
+	void orderedLmdbFallbackQuotesItsSortSeparatelyFromScanning() throws IOException {
+		try (Fixture single = Fixture.open(directory.resolve("ordered-sort-quote"), "spoc", false);
+				Fixture covering = Fixture.open(directory.resolve("ordered-index-quote"), "spoc,posc", false)) {
+			var missing = LmdbNativeAccessFacts.forPattern(single.pattern(StatementOrder.O), single.source)
+					.quote(0).withoutAdjacency().vector(1, 1);
+			var indexed = LmdbNativeAccessFacts.forPattern(covering.pattern(StatementOrder.O), covering.source)
+					.quote(0).withoutAdjacency().vector(1, 1);
+			assertThat(missing.expected(LmdbNativeCostVector.Feature.SORT_N_LOG2_N)).isPositive();
+			assertThat(missing.high(LmdbNativeCostVector.Feature.SORT_N_LOG2_N))
+					.isGreaterThanOrEqualTo(missing.expected(LmdbNativeCostVector.Feature.SORT_N_LOG2_N));
+			assertThat(indexed.high(LmdbNativeCostVector.Feature.SORT_N_LOG2_N)).isZero();
+		}
+	}
+
 	/** A small store with a fan-in of {@link #SUBJECTS}/{@link #OBJECTS} subjects per object on one predicate. */
 	private static final class Fixture implements AutoCloseable {
 		private final SailRepository repository;

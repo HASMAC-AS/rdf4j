@@ -62,9 +62,11 @@ final class LmdbNativeAccessFacts {
 	 * @param adjacency              adjacency planning work interval, or null when it cannot serve this shape
 	 * @param sourceRowsHigh         pinned source-row ceiling, including repeated fixed-context scans
 	 * @param adjacencyDirectoryHigh directory-work ceiling with that source population, not sampled output rows
+	 * @param lmdbSort               whether the LMDB route must sort because no index provides the requested order
 	 */
 	record Quote(int physicalMask, int prefixMask, int residualFields, double outputRows, double scannedRows,
-			LmdbNativeWork lmdb, LmdbNativeWork adjacency, double sourceRowsHigh, double adjacencyDirectoryHigh) {
+			LmdbNativeWork lmdb, LmdbNativeWork adjacency, double sourceRowsHigh, double adjacencyDirectoryHigh,
+			boolean lmdbSort) {
 
 		Quote {
 			Objects.requireNonNull(lmdb, "lmdb");
@@ -75,13 +77,13 @@ final class LmdbNativeAccessFacts {
 				LmdbNativeWork lmdb, LmdbNativeWork adjacency) {
 			this(physicalMask, prefixMask, residualFields, outputRows, scannedRows, lmdb, adjacency,
 					Math.max(LmdbNativeCostQuote.UNBOUNDED_COUNT, Math.max(outputRows, scannedRows)),
-					LmdbNativeCostQuote.UNBOUNDED_COUNT);
+					LmdbNativeCostQuote.UNBOUNDED_COUNT, false);
 		}
 
 		/** The same pinned-source bounds on a forced LMDB access, including an adjacency binding retry. */
 		Quote withoutAdjacency() {
 			return new Quote(physicalMask, prefixMask, residualFields, outputRows, scannedRows, lmdb, null,
-					sourceRowsHigh, adjacencyDirectoryHigh);
+					sourceRowsHigh, adjacencyDirectoryHigh, lmdbSort);
 		}
 
 		/** The source that gives the lower bound of {@link #combined()}. */
@@ -138,6 +140,11 @@ final class LmdbNativeAccessFacts {
 			builder.add(LmdbNativeCostVector.Feature.SCANNED_ROW, scannedLow, scannedExpected,
 					Math.max(scannedRows, sourceRowsHigh));
 			builder.add(LmdbNativeCostVector.Feature.DECODED_ROW, 0D, outputRows, Math.max(outputRows, sourceRowsHigh));
+			if (lmdbSort) {
+				double expectedSort = sortWork(outputRows);
+				builder.add(LmdbNativeCostVector.Feature.SORT_N_LOG2_N, 0D, expectedSort,
+						Math.max(expectedSort, sortWork(sourceRowsHigh)));
+			}
 			return builder.build();
 		}
 	}
@@ -220,7 +227,8 @@ final class LmdbNativeAccessFacts {
 		LmdbNativeWork adjacency = adjacency(mask, rows, scans);
 		LmdbNativeWork adjacencyCeiling = adjacency == null ? null : adjacency(mask, entries, scans);
 		double directoryHigh = adjacencyCeiling == null ? 0D : Math.max(0D, adjacencyCeiling.high() - entries);
-		return new Quote(mask, prefix, residualFields, rows, scanned, lmdb, adjacency, entries, directoryHigh);
+		return new Quote(mask, prefix, residualFields, rows, scanned, lmdb, adjacency, entries, directoryHigh,
+				prefix < 0 && pattern.statementOrder != null);
 	}
 
 	/**
