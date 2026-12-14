@@ -18,6 +18,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.List;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -142,10 +143,23 @@ final class MultiJoinPlan implements SlotPlan {
 		return LmdbNativeHashJoin.tryOpen(this, row, capacity);
 	}
 
-	/** Preserves merge-before-hash dominance while deferring construction of the selected batch cursor. */
+	/** Compare physical join quotes under the caller's demand before constructing a batch cursor. */
 	LmdbNativeStrategyProposal<BatchCursor> proposeBatch(RowState row, int capacity) {
 		LmdbNativeStrategyProposal<BatchCursor> mergeJoin = LmdbNativeMergeJoin.propose(this, row, capacity);
-		return mergeJoin != null ? mergeJoin : LmdbNativeHashJoin.propose(this, row, capacity);
+		LmdbNativeStrategyProposal<BatchCursor> hashJoin;
+		try {
+			hashJoin = LmdbNativeHashJoin.propose(this, row, capacity);
+		} catch (RuntimeException | Error failure) {
+			KernelRuntime.closeResource(mergeJoin, failure);
+			throw failure;
+		}
+		if (mergeJoin == null) {
+			return hashJoin;
+		}
+		if (hashJoin == null) {
+			return mergeJoin;
+		}
+		return LmdbNativeJoinProposals.best(List.of(mergeJoin, hashJoin), row);
 	}
 
 	/** The ordered physical children and filter placement for the given entry row, memoized per bound-slot mask. */
