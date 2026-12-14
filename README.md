@@ -37,6 +37,10 @@ Enabling integration tests with `-DskipITs=false` also restores these archives b
 
 Quick builds retain the complete Server, Workbench and distribution archives, including the compiled frontend. They avoid recompressing embedded JARs, so WARs and distribution ZIPs can be larger than in a regular build. The OSGi bundle is compressed once, after merging its service descriptors.
 
+Maven uses Parallel GC by default through `.mvn/jvm.config` to improve compilation throughput on HotSpot JVMs. This applies to Maven and its in-process compiler; forked test JVMs and the server keep their own settings. Parallel GC can use more memory than G1. Configure the heap for your machine through `MAVEN_OPTS`; the project does not impose a heap size or processor count.
+
+If you already select another collector, also disable this default to avoid selecting two collectors. With Maven 3, set `-XX:-UseParallelGC -XX:+UseG1GC` in `MAVEN_OPTS` to select G1, or adjust `.mvn/jvm.config` for your launcher.
+
 To use Maven's parallel reactor for a local build, try `mvn -T1C -Pquick clean install`. The appropriate thread count depends on available CPU and memory.
 
 To build the full RDF4J project, including onejar and SDK files and full aggregated javadoc, from source, run:
