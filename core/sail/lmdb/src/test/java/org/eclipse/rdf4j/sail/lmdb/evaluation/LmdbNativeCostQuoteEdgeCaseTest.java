@@ -116,6 +116,25 @@ class LmdbNativeCostQuoteEdgeCaseTest {
 		assertThat(vector.high(Feature.INDEX_SEEK)).isEqualTo(2D);
 	}
 
+	@Test
+	void multiValueOutputBoundsFollowConcreteAndHypotheticalSelection() {
+		RowState row = LmdbNativeCostVectorsTest.row(100L);
+		PatternPlan alternative = pattern(ContextConstraint.UNRESTRICTED);
+		MultiValuePatternPlan multi = new MultiValuePatternPlan(row.source, 0, new long[] { 11L, 12L },
+				new PatternPlan[] { alternative, alternative }, null);
+		assertThat(LmdbNativeCostVectors.rowBounds(multi, row, 1L).high()).isEqualTo(200D);
+		row.bind(0, 99L);
+		assertThat(LmdbNativeWork.rowsOut(multi, row, 1L)).isZero();
+		assertThat(LmdbNativeCostVectors.rowBounds(multi, row, 1L)).isEqualTo(LmdbNativeWork.RowBounds.ZERO);
+		assertThat(LmdbNativeCostVectors.plan(multi, row, 1L, Feature.BATCH_ROW).isZero()).isTrue();
+
+		RowState matching = LmdbNativeCostVectorsTest.row(100L);
+		matching.bind(0, 11L);
+		assertThat(LmdbNativeCostVectors.rowBounds(multi, matching, 1L).high()).isEqualTo(100D);
+		assertThat(LmdbNativeWork.rowsOut(multi, matching, 1L))
+				.isEqualTo(LmdbNativeWork.rowsOut(alternative, matching, 1L));
+	}
+
 	private static PatternPlan pattern(ContextConstraint contexts) {
 		int[][] prefixes = new int[StatementOrder.values().length + 1][16];
 		for (int[] row : prefixes) {

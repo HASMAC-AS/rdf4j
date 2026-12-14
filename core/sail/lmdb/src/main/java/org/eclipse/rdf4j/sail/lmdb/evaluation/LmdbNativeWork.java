@@ -141,6 +141,9 @@ record LmdbNativeWork(double low, double high) {
 		if (plan instanceof PatternPlan pattern) {
 			return pattern.rowBounds(row, boundMask);
 		}
+		if (plan instanceof MultiValuePatternPlan multi) {
+			return multi.rowBounds(row, boundMask);
+		}
 		if (plan instanceof ValuesPlan values) {
 			return new RowBounds(values.producedMask == 0L ? values.rows.length : 0D, values.rows.length);
 		}
@@ -209,7 +212,20 @@ record LmdbNativeWork(double low, double high) {
 			MultiJoinPlan.OrderedPlan ordered = multiJoin.derivedPlan(boundMask);
 			return rowsOnlyChain(ordered.order, ordered.order.length, row, boundMask);
 		}
-		if (plan instanceof MultiValuePatternPlan multi && multi.alternatives.length > 0) {
+		if (plan instanceof MultiValuePatternPlan multi) {
+			if (multi.alternatives.length == 0 && multi.fallback == null) {
+				return 0D;
+			}
+			if (multi.fallback == null && multi.constrainedSlot >= 0 && row != null
+					&& (boundMask & row.boundMask() & (1L << multi.constrainedSlot)) != 0L) {
+				long value = row.slots[multi.constrainedSlot];
+				for (int i = 0; i < multi.constants.length; i++) {
+					if (multi.constants[i] == value) {
+						return rowsOut(multi.alternatives[i], row, boundMask);
+					}
+				}
+				return 0D;
+			}
 			// each alternative is one pattern with its constant in place: their rows add up under the bound mask
 			// (the plan's own estimate reports its unbound static size whatever is bound: medical q4 and q7 quoted
 			// two billion rows for every strategy, 2026-11-03); a bound constrained slot selects one of them
@@ -222,7 +238,7 @@ record LmdbNativeWork(double low, double high) {
 				}
 				sum += rows;
 			}
-			if (!Double.isNaN(sum)) {
+			if (Double.isFinite(sum) && multi.alternatives.length > 0) {
 				return multi.constrainedSlot >= 0 && (boundMask & (1L << multi.constrainedSlot)) != 0L
 						? sum / multi.alternatives.length
 						: sum;

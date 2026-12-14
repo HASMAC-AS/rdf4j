@@ -150,6 +150,33 @@ final class MultiValuePatternPlan implements SlotPlan {
 		return LmdbNativeWork.exact(LmdbNativeWork.SEEK * alternatives.length + rows);
 	}
 
+	/** Output ceilings follow the same concrete, enumerated and nullable fallback routes as open(). */
+	LmdbNativeWork.RowBounds rowBounds(RowState row, long mask) {
+		long constrained = constrainedSlot < 0 ? 0L : 1L << constrainedSlot;
+		long entry = row == null ? 0L : row.boundMask() & mask;
+		long fallbackMask = fallback == null ? 0L : fallback.producedMask() | constrained;
+		if ((entry & fallbackMask) != 0L) {
+			return new LmdbNativeWork.RowBounds(0D, fallback.rowBounds(row, mask).high());
+		}
+		if ((entry & constrained) != 0L) {
+			long value = row.slots[constrainedSlot];
+			for (int i = 0; i < constants.length; i++) {
+				if (constants[i] == value) {
+					return alternatives[i].rowBounds(row, mask);
+				}
+			}
+			return LmdbNativeWork.RowBounds.ZERO;
+		}
+		double high = 0D;
+		for (PatternPlan alternative : alternatives) {
+			high = LmdbNativeCostVector.upperAdd(high, alternative.rowBounds(row, mask).high());
+		}
+		if ((mask & fallbackMask) != 0L) {
+			high = Math.max(high, fallback.rowBounds(row, mask).high());
+		}
+		return new LmdbNativeWork.RowBounds(0D, high);
+	}
+
 	@Override
 	public double estimate(RowState row) {
 		if (fallback != null && shouldUseFallback(row)) {
