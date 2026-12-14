@@ -48,6 +48,18 @@ class LmdbNativeSelectorEdgeCaseTest {
 		}
 	}
 
+	@Test
+	void fullInputReplayIsChargedWhenTheConsumerCannotProrateDemand() {
+		LmdbNativeCandidate<String> candidate = candidate("blocking", 100D)
+				.withCompletion(LmdbNativeCandidate.Completion.fullReplay(() -> 500D));
+		for (double demand : new double[] { -1D, 1D, 10D, Double.NaN }) {
+			LmdbNativeCostVector work = candidate.consumed(demand, true);
+			assertThat(work.expected(Feature.OUTPUT_MATERIALIZATION)).isEqualTo(500D);
+			assertThat(work.expected(Feature.REPLAY_PUBLICATION_ROW)).isEqualTo(500D);
+		}
+		assertThat(candidate.consumed(0D, true).expected(Feature.REPLAY_PUBLICATION_ROW)).isZero();
+	}
+
 	private static LmdbNativeCandidate<String> candidate(String id, double scannedRows) {
 		return LmdbNativeCandidate.of(id, LmdbNativeCostQuote.streaming(
 				LmdbNativeCostVector.point(Feature.SCANNED_ROW, scannedRows), 1D), () -> id);

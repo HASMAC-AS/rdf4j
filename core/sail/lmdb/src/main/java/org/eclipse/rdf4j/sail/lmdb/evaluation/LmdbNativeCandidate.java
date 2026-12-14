@@ -135,12 +135,19 @@ record LmdbNativeCandidate<T>(String id, LmdbNativeCostQuote quote, Opener<T> op
 
 	LmdbNativeCostVector consumed(double rows, boolean distinctConsumer) {
 		double wanted = LmdbNativeSelector.consumableRows(quote, rows, distinctConsumer);
-		if (wanted <= 0D) {
+		if (wanted == 0D) {
+			return quote.forSlice(wanted);
+		}
+		if (completion.boundary() == Boundary.FULL_INPUT) {
+			// Replay is required even when the demand is unbounded or DISTINCT prevents prorating it.
+			return completion.fullInputWork(quote.forSlice(-1D));
+		}
+		if (!(wanted > 0D)) {
 			return quote.forSlice(wanted);
 		}
 		return switch (completion.boundary()) {
 		case ROW -> quote.forSlice(wanted);
-		case FULL_INPUT -> completion.fullInputWork(quote.forSlice(-1D));
+		case FULL_INPUT -> throw new AssertionError("handled above");
 		case GROUP_PREFIX -> {
 			LmdbNativeCostQuote priced = Double.isFinite(completion.outputs())
 					? quote.withOutputRows(completion.outputs())
