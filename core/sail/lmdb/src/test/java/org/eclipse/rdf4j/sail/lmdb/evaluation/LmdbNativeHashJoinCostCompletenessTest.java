@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.spy;
@@ -286,8 +287,7 @@ class LmdbNativeHashJoinCostCompletenessTest {
 					.thenReturn(plan);
 			var quote = LmdbNativeKernelHashCostQuote.quote(fixture.join, fixture.row, Feature.GENERATED_ROW,
 					100D, 8);
-			assertThat(quote).as("an entry binding outside both patterns does not change the private build")
-					.isNotNull();
+			assertThat(quote).as("an entry binding outside both patterns does not change the private build").isNotNull();
 			assertThat(quote.startup().expected(Feature.HASH_BUILD_ROW)).isEqualTo(100D);
 		}
 	}
@@ -331,6 +331,25 @@ class LmdbNativeHashJoinCostCompletenessTest {
 					.as("prefetched raw rows have not all executed their hash lookup")
 					.isEqualTo(1D);
 		}
+	}
+
+	@Test
+	void anExactKeyDomainCorrectsAnExternallySuppliedKernelBuildEstimate() {
+		Fixture fixture = fixture(2D, 100D, false);
+		fixture.source.leftExactDomain = 10L;
+		var plan = new LmdbNativeHashJoin.KernelHashPlan(fixture.right, fixture.left, new int[] { 0 },
+				1_000_000, 2D);
+		var quote = LmdbNativeKernelHashCostQuote.quote(fixture.join, plan, fixture.row, Feature.GENERATED_ROW,
+				10D, 8);
+		assertThat(quote.startup().expected(Feature.HASH_BUILD_ROW))
+				.as("ten exact build keys require at least ten rows despite an externally supplied estimate of two")
+				.isEqualTo(10D);
+		assertThat(quote.startup().expected(Feature.DECODED_ROW))
+				.as("known unavailable adjacency retains the corrected decoded population of the LMDB scan")
+				.isEqualTo(10D);
+		assertThat(quote.startup().expected(Feature.SCANNED_ROW))
+				.as("correcting matching rows must preserve the full residual sweep")
+				.isEqualTo(fixture.source.profile.entries());
 	}
 
 	@Test
@@ -388,6 +407,8 @@ class LmdbNativeHashJoinCostCompletenessTest {
 		private final List<Long> opened = new ArrayList<>();
 		private double leftFanout = 1D;
 		private double rightFanout = 1D;
+		private long emptyPredicate = UNKNOWN_ID;
+		private long leftExactDomain = -1L;
 		private final long[][] quads = {
 				{ 1L, LEFT, 101L, 9L }, { 2L, LEFT, 102L, 9L }, { 3L, LEFT, 103L, 9L },
 				{ 1L, RIGHT, 201L, 9L }, { 2L, RIGHT, 202L, 9L }, { 3L, RIGHT, 203L, 9L }
@@ -420,6 +441,17 @@ class LmdbNativeHashJoinCostCompletenessTest {
 		}
 
 		@Override
+		public OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
+			return predicate == LEFT && bySubject && leftExactDomain >= 0L
+					? OptionalLong.of(leftExactDomain) : OptionalLong.empty();
+		}
+
+		@Override
+		public OptionalLong exactPredicateCount(long predicate) {
+			return predicate == emptyPredicate ? OptionalLong.of(0L) : OptionalLong.empty();
+		}
+
+		@Override
 		public OptionalDouble meanFanOut(long predicate, boolean bySubject) {
 			return bySubject ? OptionalDouble.of(predicate == LEFT ? leftFanout : rightFanout)
 					: OptionalDouble.empty();
@@ -435,7 +467,7 @@ class LmdbNativeHashJoinCostCompletenessTest {
 				public long[] next() {
 					while (index < quads.length) {
 						long[] next = quads[index++];
-						if (matches(subj, next[0]) && matches(pred, next[1]) && matches(obj, next[2])
+						if (next[1] != emptyPredicate && matches(subj, next[0]) && matches(pred, next[1]) && matches(obj, next[2])
 								&& matches(context, next[3])) {
 							return next;
 						}
@@ -452,7 +484,8 @@ class LmdbNativeHashJoinCostCompletenessTest {
 
 		@Override
 		public long count(long subj, long pred, long obj, long context) {
-			return pred == LEFT || pred == RIGHT ? 3L : quads.length;
+			return pred == emptyPredicate && pred != UNKNOWN_ID ? 0L
+					: pred == LEFT || pred == RIGHT ? 3L : emptyPredicate == UNKNOWN_ID ? quads.length : 3L;
 		}
 
 		@Override

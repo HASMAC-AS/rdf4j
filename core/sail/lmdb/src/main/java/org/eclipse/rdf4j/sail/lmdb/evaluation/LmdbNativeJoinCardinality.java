@@ -40,16 +40,25 @@ final class LmdbNativeJoinCardinality {
 		}
 		double leftRows = boundedExpected(LmdbNativeCostVectors.rows(left, row, boundMask), leftBounds);
 		double rightRows = boundedExpected(LmdbNativeCostVectors.rows(right, row, boundMask), rightBounds);
+		var leftDomains = LmdbNativeJoinInputCost.predicateDomains(left, row, boundMask);
+		var rightDomains = LmdbNativeJoinInputCost.predicateDomains(right, row, boundMask);
+		if (leftDomains != null) {
+			leftRows = Math.max(leftRows, leftDomains.minimum(leftBounds));
+		}
+		if (rightDomains != null) {
+			rightRows = Math.max(rightRows, rightDomains.minimum(rightBounds));
+		}
 		long keys = left.producedMask & right.producedMask & ~boundMask;
-		if (row != null && row.source != null && Long.bitCount(keys) == 1
-				&& wholePredicate(left, boundMask) && wholePredicate(right, boundMask)
+		if (leftDomains != null && rightDomains != null && Long.bitCount(keys) == 1
 				&& Double.isFinite(leftRows) && Double.isFinite(rightRows)) {
 			int key = Long.numberOfTrailingZeros(keys);
 			Boolean leftBySubject = endpoint(left, key);
 			Boolean rightBySubject = endpoint(right, key);
 			if (leftBySubject != null && rightBySubject != null) {
-				KeyDomain leftDomain = keyDomain(row.source, left.p.constant, leftBySubject, leftBounds);
-				KeyDomain rightDomain = keyDomain(row.source, right.p.constant, rightBySubject, rightBounds);
+				KeyDomain leftDomain = keyDomain(row.source, left.p.constant, leftBySubject, leftBounds,
+						leftDomains.exact(leftBySubject));
+				KeyDomain rightDomain = keyDomain(row.source, right.p.constant, rightBySubject, rightBounds,
+						rightDomains.exact(rightBySubject));
 				if (leftDomain.keys == 0D || rightDomain.keys == 0D) {
 					return 0D;
 				}
@@ -69,6 +78,9 @@ final class LmdbNativeJoinCardinality {
 		long rightMask = boundMask | left.producedMask;
 		double conditionalRows = boundedExpected(LmdbNativeCostVectors.rows(right, row, rightMask),
 				LmdbNativeCostVectors.rowBounds(right, row, rightMask));
+		if (rightDomains != null && (right.producedMask & rightMask) == 0L) {
+			conditionalRows = Math.max(conditionalRows, rightDomains.minimum(rightBounds));
+		}
 		return Math.min(ceiling, product(leftRows, conditionalRows));
 	}
 
@@ -80,8 +92,7 @@ final class LmdbNativeJoinCardinality {
 	}
 
 	private static KeyDomain keyDomain(NativeLmdbQuerySource source, long predicate, boolean bySubject,
-			LmdbNativeWork.RowBounds population) {
-		OptionalLong exact = source.adjacencyKeyDomainCardinality(predicate, bySubject);
+			LmdbNativeWork.RowBounds population, OptionalLong exact) {
 		if (exact.isPresent()) {
 			long keys = exact.getAsLong();
 			// Contradictory metadata cannot describe the captured source. Discard the domain rather than
@@ -95,12 +106,6 @@ final class LmdbNativeJoinCardinality {
 	}
 
 	private record KeyDomain(double keys, boolean exact) {
-	}
-
-	private static boolean wholePredicate(PatternPlan pattern, long boundMask) {
-		return pattern.p.isConstant() && !pattern.s.isConstant() && !pattern.o.isConstant()
-				&& !pattern.c.isConstant() && !pattern.contexts.isFixed() && !pattern.namedContextScope
-				&& pattern.range == null && !pattern.hasRepeatedSlot() && (pattern.producedMask & boundMask) == 0L;
 	}
 
 	private static Boolean endpoint(PatternPlan pattern, int slot) {

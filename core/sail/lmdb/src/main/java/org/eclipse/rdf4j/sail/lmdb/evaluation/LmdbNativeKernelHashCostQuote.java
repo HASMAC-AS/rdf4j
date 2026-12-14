@@ -68,15 +68,13 @@ final class LmdbNativeKernelHashCostQuote {
 			emission = withAlternativeBounds(emission, retry);
 		}
 		LmdbNativeCostVector startup = LmdbNativeCostVector.point(Feature.OPEN, 1D)
-				.plus(withAlternativeBounds(build, LmdbNativeCostVector.zero()))
-				.plus(probeStartup);
+				.plus(withAlternativeBounds(build, LmdbNativeCostVector.zero())).plus(probeStartup);
 		if (!usableOutput) {
 			// Output estimates do not decide whether the physical inputs must be built and probed. Without a
 			// usable output population, keep both in full rather than inventing a fraction or output-buffer count.
 			// This helper has no exact-empty proof: a sampled zero may still visit matching payloads and allocate
 			// consumer BindingSets. Keep those ceilings unknown without inventing a nonzero expected cardinality.
-			LmdbNativeCostVector producer = probes.plus(scanAccess)
-					.plus(emission)
+			LmdbNativeCostVector producer = probes.plus(scanAccess).plus(emission)
 					.plus(LmdbNativeCostVector.bounds(Feature.OUTPUT_MATERIALIZATION, 0D, 0D,
 							LmdbNativeCostQuote.UNBOUNDED_COUNT));
 			return new LmdbNativeCostQuote(startup, producer, Double.NaN, false, false);
@@ -142,8 +140,7 @@ final class LmdbNativeKernelHashCostQuote {
 		if (!(outputRows > 0D) || !Double.isFinite(outputRows)) {
 			return new LmdbNativeCostQuote(startup,
 					work.plus(LmdbNativeCostVector.bounds(Feature.OUTPUT_MATERIALIZATION, 0D, 0D,
-							LmdbNativeCostQuote.UNBOUNDED_COUNT)),
-					Double.NaN, false, false);
+							LmdbNativeCostQuote.UNBOUNDED_COUNT)), Double.NaN, false, false);
 		}
 		return new LmdbNativeCostQuote(startup, rowOccurrences(Feature.OUTPUT_MATERIALIZATION, outputRows, bounds),
 				outputRows, false, false, new LmdbNativeCostQuote.ChunkedWork(work, outputRows, fillRows));
@@ -297,8 +294,7 @@ final class LmdbNativeKernelHashCostQuote {
 	}
 
 	private static double expectedBuildRows(LmdbNativeHashJoin.KernelHashPlan plan, RowState row) {
-		return LmdbNativeJoinInputCost.boundedEstimate(plan.buildRowsEstimate,
-				plan.build.rowBounds(row, row.boundMask()), row);
+		return LmdbNativeJoinInputCost.expectedRows(plan.build, row, row.boundMask(), plan.buildRowsEstimate);
 	}
 
 	private static LmdbNativeCostVector expectedBuildPrefix(LmdbNativeCostVector full, double fraction) {
@@ -335,6 +331,7 @@ final class LmdbNativeKernelHashCostQuote {
 				.plus(rowOccurrences(Feature.HASH_PROBE, probeRows, rows));
 	}
 
+
 	/** HashProbe visits matching payloads independently of the key lookup that found their chain. */
 	private static LmdbNativeCostVector matchVector(LmdbNativeHashJoin.KernelHashPlan plan, RowState row,
 			Feature rowFeature, double outputRows) {
@@ -365,8 +362,7 @@ final class LmdbNativeKernelHashCostQuote {
 	private static LmdbNativeWork.RowBounds outputBounds(LmdbNativeHashJoin.KernelHashPlan plan, RowState row) {
 		// Shared slots and sampled fan-out do not prove key uniqueness. Every build row may match every probe row.
 		return new LmdbNativeWork.RowBounds(0D, LmdbNativeCostVectors
-				.productBounds(plan.build.rowBounds(row, row.boundMask()), plan.probe.rowBounds(row, row.boundMask()))
-				.high());
+				.productBounds(plan.build.rowBounds(row, row.boundMask()), plan.probe.rowBounds(row, row.boundMask())).high());
 	}
 
 	private static LmdbNativeCostVector outputMaterialization(LmdbNativeHashJoin.KernelHashPlan plan, RowState row,
@@ -380,6 +376,7 @@ final class LmdbNativeKernelHashCostQuote {
 		return LmdbNativeCostVector.bounds(feature, 0D, expected, rowCeiling(rows, expected));
 	}
 
+
 	private static double rowCeiling(LmdbNativeWork.RowBounds rows, double expected) {
 		double high = finite(rows.high()) ? rows.high() : LmdbNativeCostQuote.UNBOUNDED_COUNT;
 		return Math.max(expected, high);
@@ -387,8 +384,7 @@ final class LmdbNativeKernelHashCostQuote {
 
 	private static LmdbNativeCostVector fallbackVector(MultiJoinPlan input, LmdbNativeHashJoin.KernelHashPlan plan,
 			RowState row, Feature rowFeature) {
-		LmdbNativeCostVector fallback = LmdbNativePlanExecutionProfile.kernelVector(input, row, row.boundMask(),
-				rowFeature);
+		LmdbNativeCostVector fallback = LmdbNativePlanExecutionProfile.kernelVector(input, row, row.boundMask(), rowFeature);
 		fallback = withAlternativeBounds(fallback, scanChain(input, row, rowFeature));
 		return withAlternativeBounds(fallback, scanPattern(plan.probe, row, row.boundMask(), rowFeature));
 	}
@@ -467,7 +463,7 @@ final class LmdbNativeKernelHashCostQuote {
 		LmdbNativeAccessFacts.Quote scan = preferred.withoutAdjacency();
 		return LmdbNativeJoinInputCost.patternWork(pattern, row, mask,
 				scan.vector(pattern.accessProfile.sources(), 1).plus(LmdbNativeCostVectors.perRow(rowFeature, rows)),
-				rowFeature, rows);
+				rowFeature, rows, true);
 	}
 
 	private static LmdbNativeCostVector withAlternativeBounds(LmdbNativeCostVector preferred,
