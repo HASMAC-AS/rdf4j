@@ -178,6 +178,51 @@ class LmdbNativeHashJoinCostCompletenessTest {
 		}
 	}
 
+	@Test
+	void duplicateKernelOutputStillRequiresOneCompleteProbe() {
+		Fixture fixture = fixture(100D, 1_000D, false);
+		fixture.source.leftFanout = 100D;
+		fixture.source.rightFanout = 1_000D;
+		var plan = new LmdbNativeHashJoin.KernelHashPlan(fixture.right, fixture.left, new int[] { 0 },
+				1_000_000, 100D);
+		try (var lowering = mockStatic(LmdbNativeKernelLowering.class)) {
+			lowering.when(() -> LmdbNativeKernelLowering.preferredRowHashPlan(fixture.join, fixture.row))
+					.thenReturn(plan);
+			var quote = LmdbNativeKernelHashCostQuote.quote(fixture.join, fixture.row, Feature.GENERATED_ROW,
+					100_000D, 8);
+			assertThat(quote.forSlice(1D).expected(Feature.HASH_PROBE))
+					.as("a generated hash probe is indivisible even when it emits many duplicates")
+					.isGreaterThanOrEqualTo(1D);
+		}
+	}
+
+	@Test
+	void assumedParallelSpeedupDoesNotReduceAHashBuildCeiling() {
+		Fixture fixture = fixture(100D, 10_000D, false);
+		var plan = new LmdbNativeHashJoin.KernelHashPlan(fixture.right, fixture.left, new int[] { 0 },
+				1_000_000, 100D);
+		try (var lowering = mockStatic(LmdbNativeKernelLowering.class);
+				var prior = mockStatic(LmdbNativeStaticPrior.class)) {
+			lowering.when(() -> LmdbNativeKernelLowering.preferredRowHashPlan(fixture.join, fixture.row))
+					.thenReturn(plan);
+			prior.when(() -> LmdbNativeStaticPrior.parallelSpeedup(any(LmdbNativeStaticPrior.ParallelShape.class),
+					eq(4))).thenReturn(1D);
+			var unscaled = LmdbNativeKernelHashCostQuote.parallelQuote(fixture.join, fixture.row,
+					Feature.GENERATED_ROW, 10_000D, 4);
+			prior.when(() -> LmdbNativeStaticPrior.parallelSpeedup(any(LmdbNativeStaticPrior.ParallelShape.class),
+					eq(4))).thenReturn(2D);
+			var faster = LmdbNativeKernelHashCostQuote.parallelQuote(fixture.join, fixture.row,
+					Feature.GENERATED_ROW, 10_000D, 4);
+			assertThat(unscaled).isNotNull();
+			assertThat(faster).isNotNull();
+			assertThat(faster.total().expected(Feature.HASH_BUILD_ROW))
+					.isEqualTo(unscaled.total().expected(Feature.HASH_BUILD_ROW) / 2D);
+			assertThat(faster.total().high(Feature.HASH_BUILD_ROW))
+					.as("throughput is an expectation, and one worker may pay the whole uncertain tail")
+					.isEqualTo(unscaled.total().high(Feature.HASH_BUILD_ROW));
+		}
+	}
+
 	private static Fixture fixture(double leftRows, double rightRows, boolean leftGraphPayload) {
 		Source source = new Source();
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("key", 0, "left", 1, "right", 2, "graph", 3), null);
