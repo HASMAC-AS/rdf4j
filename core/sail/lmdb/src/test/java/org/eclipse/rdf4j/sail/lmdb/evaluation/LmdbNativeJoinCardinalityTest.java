@@ -21,8 +21,7 @@ class LmdbNativeJoinCardinalityTest {
 	@Test
 	void oppositeEndpointsUseTheirOwnKeyDomainsAndRetainBagMultiplicity() {
 		RowState row = LmdbNativeFactorizedQuoteTest.row(new StatsSource(100_000L)
-				.predicate(1L, 3D, 3_000L)
-				.predicateByObject(2L, 4D, 2_000L));
+				.predicate(1L, 3D, 3_000L).predicateByObject(2L, 4D, 2_000L));
 		PatternPlan left = LmdbNativeFactorizedQuoteTest.edge(0, 1L, 1, 9_000D);
 		PatternPlan right = LmdbNativeFactorizedQuoteTest.edge(2, 2L, 0, 8_000D);
 		assertThat(LmdbNativeJoinCardinality.expectedRows(left, right, row, 0L)).isEqualTo(24_000D);
@@ -32,8 +31,7 @@ class LmdbNativeJoinCardinalityTest {
 	@Test
 	void graphRestrictedInputsDoNotReuseWholePredicateKeyDomains() {
 		RowState row = LmdbNativeFactorizedQuoteTest.row(new StatsSource(100_000L)
-				.predicate(1L, 3D, 3_000L)
-				.predicate(2L, 3D, 2_000L));
+				.predicate(1L, 3D, 3_000L).predicate(2L, 3D, 2_000L));
 		PatternPlan left = LmdbNativeFactorizedQuoteTest.edge(0, 1L, 1, 9_000D);
 		PatternPlan right = new PatternPlan(Term.slot(0), Term.constant(2L), Term.slot(2), Term.constant(99L),
 				ContextConstraint.UNRESTRICTED, false, 6_000D);
@@ -45,8 +43,7 @@ class LmdbNativeJoinCardinalityTest {
 	@Test
 	void aBoundKeyUsesTheConditionalPopulation() {
 		RowState row = LmdbNativeFactorizedQuoteTest.row(new StatsSource(100_000L)
-				.predicate(1L, 3D, 3_000L)
-				.predicate(2L, 4D, 2_000L));
+				.predicate(1L, 3D, 3_000L).predicate(2L, 4D, 2_000L));
 		PatternPlan left = LmdbNativeFactorizedQuoteTest.edge(0, 1L, 1, 9_000D);
 		PatternPlan right = LmdbNativeFactorizedQuoteTest.edge(0, 2L, 2, 8_000D);
 		assertThat(LmdbNativeJoinCardinality.expectedRows(left, right, row, 1L)).isEqualTo(12D);
@@ -55,11 +52,71 @@ class LmdbNativeJoinCardinalityTest {
 	@Test
 	void aFiniteDomainDivisionAvoidsIntermediateOverflow() {
 		RowState row = LmdbNativeFactorizedQuoteTest.row(new StatsSource(Long.MAX_VALUE)
-				.predicate(1L, 1D, Long.MAX_VALUE)
-				.predicate(2L, 1D, Long.MAX_VALUE));
-		PatternPlan left = LmdbNativeFactorizedQuoteTest.edge(0, 1L, 1, 1E200D);
-		PatternPlan right = LmdbNativeFactorizedQuoteTest.edge(0, 2L, 2, 1E120D);
+				.predicate(1L, 1D, Long.MAX_VALUE).predicate(2L, 1D, Long.MAX_VALUE));
+		// No captured population bounds: these deliberately enormous samples exercise only safe arithmetic.
+		PatternPlan left = new PatternPlan(Term.slot(0), Term.constant(1L), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 1E200D);
+		PatternPlan right = new PatternPlan(Term.slot(0), Term.constant(2L), Term.slot(2), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, 1E120D);
 		double expected = LmdbNativeJoinCardinality.expectedRows(left, right, row, 0L);
 		assertThat(expected).isFinite().isGreaterThan(1E300D).isLessThan(Double.MAX_VALUE);
+	}
+
+	@Test
+	void overshootingSamplesRespectTheirCapturedInputPopulationBounds() {
+		RowState row = LmdbNativeFactorizedQuoteTest.row(new StatsSource(48L)
+				.predicate(1L, 1D, 12L).predicate(2L, 3D, 12L).adjacencyServed(true));
+		PatternPlan left = boundedPattern(1L, 1, 120D, 48L, false);
+		PatternPlan right = boundedPattern(2L, 2, 360D, 48L, false);
+		// Each side can contain at most 48 rows. The overlap expectation is 48*48/12, not 120*360/12.
+		assertThat(LmdbNativeJoinCardinality.expectedRows(left, right, row, 0L)).isEqualTo(192D);
+		assertThat(LmdbNativeJoinCardinality.expectedRows(right, left, row, 0L)).isEqualTo(192D);
+	}
+
+	@Test
+	void restrictedConditionalFallbackAlsoRespectsTheCartesianCeiling() {
+		RowState row = LmdbNativeFactorizedQuoteTest.row(new StatsSource(48L)
+				.predicate(1L, 1D, 12L).predicate(2L, 500D, 1L));
+		PatternPlan left = boundedPattern(1L, 1, 120D, 48L, false);
+		PatternPlan right = boundedPattern(2L, 2, 360D, 48L, true);
+		assertThat(LmdbNativeJoinCardinality.expectedRows(left, right, row, 0L)).isEqualTo(48D * 48D);
+	}
+
+	@Test
+	void exactKeyDomainsPreventAnImpossibleUndershootingInputExpectation() {
+		RowState row = LmdbNativeFactorizedQuoteTest.row(new StatsSource(100L)
+				.predicate(1L, 1D, 10L).predicate(2L, 1D, 10L).adjacencyServed(true));
+		PatternPlan left = boundedPattern(1L, 1, 2D, 100L, false);
+		PatternPlan right = boundedPattern(2L, 2, 3D, 100L, false);
+		// Ten exact keys require at least ten input records, while their actual intersection remains unknown.
+		assertThat(LmdbNativeJoinCardinality.expectedRows(left, right, row, 0L)).isEqualTo(10D);
+		assertThat(LmdbNativeJoinCardinality.expectedRows(right, left, row, 0L)).isEqualTo(10D);
+	}
+
+	@Test
+	void sampledKeyDomainsCannotEstablishThatInputPopulationMinimum() {
+		RowState row = LmdbNativeFactorizedQuoteTest.row(new StatsSource(100L)
+				.predicate(1L, 1D, 10L).predicate(2L, 1D, 10L));
+		PatternPlan left = boundedPattern(1L, 1, 2D, 100L, false);
+		PatternPlan right = boundedPattern(2L, 2, 3D, 100L, false);
+		assertThat(LmdbNativeJoinCardinality.expectedRows(left, right, row, 0L)).isEqualTo(2D);
+	}
+
+	@Test
+	void exactDomainsThatContradictCapturedPopulationBoundsAreIgnored() {
+		RowState row = LmdbNativeFactorizedQuoteTest.row(new StatsSource(48L)
+				.predicate(1L, 3D, 200L).predicate(2L, 3D, 200L).adjacencyServed(true));
+		PatternPlan left = boundedPattern(1L, 1, 24D, 48L, false);
+		PatternPlan right = boundedPattern(2L, 2, 24D, 48L, false);
+		// A 48-row captured source cannot have 200 exact keys. Retain the ordinary conditional expectation.
+		assertThat(LmdbNativeJoinCardinality.expectedRows(left, right, row, 0L)).isEqualTo(72D);
+		assertThat(LmdbNativeJoinCardinality.expectedRows(right, left, row, 0L)).isEqualTo(72D);
+	}
+
+	private static PatternPlan boundedPattern(long predicate, int objectSlot, double rows, long entries,
+			boolean restrictedGraph) {
+		return new PatternPlan(Term.slot(0), Term.constant(predicate), Term.slot(objectSlot),
+				restrictedGraph ? Term.constant(99L) : Term.unbound(), ContextConstraint.UNRESTRICTED,
+				false, null, "", null, rows, LmdbNativeFactorizedQuoteTest.coveringProfile(entries));
 	}
 }
