@@ -787,8 +787,21 @@ final class LmdbNativeCostVectors {
 			mask |= order[i].producedMask();
 		}
 		double outputHigh = prefixBounds.high();
+		double admitted = emitCap == Long.MAX_VALUE ? prefixRows
+				: expectedTopKAdmissions(prefixRows, emitCap);
+		LmdbNativeCostVector payloadCopies = LmdbNativeCostVector.zero();
 		for (int i = prefixLength; i < order.length; i++) {
 			double branchHigh = rowHigh(order[i], row, mask);
+			if (roles[i - prefixLength] == BranchRole.ENUM) {
+				// FlatRowCursor lends its branch buffers. Every retained prefix row therefore copies
+				// each payload run into the sort arena, even when the branch was a memo hit. TopK
+				// avoids copies for rejected rows; adversarial order can still admit every input.
+				double records = expectedRows(facts.depth(i).rowsPerKey(),
+						new LmdbNativeWork.RowBounds(0D, branchHigh), row);
+				payloadCopies = payloadCopies.plus(boundedRows(Feature.BATCH_ROW, multiply(admitted, records),
+						new LmdbNativeWork.RowBounds(0D,
+								LmdbNativeCostVector.upperMultiply(prefixBounds.high(), branchHigh))));
+			}
 			outputHigh = LmdbNativeCostVector.upperMultiply(outputHigh,
 					roles[i - prefixLength] == BranchRole.EXISTS ? Math.min(1D, branchHigh) : branchHigh);
 		}
@@ -797,9 +810,18 @@ final class LmdbNativeCostVectors {
 		}
 		LmdbNativeWork.RowBounds outputBounds = new LmdbNativeWork.RowBounds(0D, outputHigh);
 		emitted = expectedRows(emitted, outputBounds, row);
-		return access.plus(boundedRows(Feature.BATCH_ROW, prefixRows, prefixBounds))
+		return access.plus(payloadCopies).plus(boundedRows(Feature.BATCH_ROW, prefixRows, prefixBounds))
 				.plus(boundedRows(Feature.SORT_N_LOG2_N, sortUnits, new LmdbNativeWork.RowBounds(0D, sortHigh)))
 				.plus(boundedRows(Feature.GENERATED_ROW, emitted, outputBounds));
+	}
+
+	/** Uniform arrival ranks admit the first K rows and about K / rank of each later row. */
+	private static double expectedTopKAdmissions(double rows, long capacity) {
+		if (capacity <= 0L || rows == 0D) {
+			return 0D;
+		}
+		double kept = Math.min(rows, capacity);
+		return Math.min(rows, multiply(kept, 1D + Math.log(rows / kept)));
 	}
 
 	private static FactorizedRowsProfile factorizedRows(SlotPlan[] order, int prefixLength, BranchRole[] roles,
@@ -810,7 +832,7 @@ final class LmdbNativeCostVectors {
 		LmdbNativeFanOutFacts facts = LmdbNativeFanOutFacts.forFactorized(order, order.length, prefixLength, row,
 				boundMask, depth0Keys);
 		LmdbNativeCostVector filterWork = physical == null ? LmdbNativeCostVector.zero()
-				: factorizedRowFilters(physical, facts, row, emitRows);
+				: factorizedRowFilters(physical, facts, row);
 		if (!facts.priceable()) {
 			// an unpriceable child keeps the sweep estimate of the chain form
 			return new FactorizedRowsProfile(factorized(order, prefixLength, row, boundMask, Feature.BATCH_ROW)
@@ -863,7 +885,8 @@ final class LmdbNativeCostVectors {
 		for (int b = prefixLength; b < order.length; b++) {
 			LmdbNativeFanOutFacts.Depth depth = facts.depth(b);
 			BranchRole role = roles[b - prefixLength];
-			double keys = rowBranchKeys(depth, prefixRows, physical, b - prefixLength, row);
+			double keys = rowBranchKeys(depth, prefixRows, physical, b - prefixLength, row,
+					role == BranchRole.ENUM);
 			double hitting = multiply(keys, depth.hitProbability());
 			double rawOpens = keys;
 			double rowsHigh = rowHigh(order[b], row, depth.maskBefore());
@@ -889,7 +912,7 @@ final class LmdbNativeCostVectors {
 				}
 			}
 			probe = withAccessHigh(probe, rowsHigh, role == BranchRole.ENUM, false);
-			if (emitRows && role == BranchRole.ENUM && order[b] instanceof PatternPlan) {
+			if (role == BranchRole.ENUM && order[b] instanceof PatternPlan) {
 				// A raw successful first hit retains a marker, not its value buffer. The second hit scans
 				// again to promote it; misses are retained immediately. Uniform repeated-key occupancy is
 				// an expectation, not a bound. Cache-backed probes and retention refusal can revisit every
@@ -931,7 +954,7 @@ final class LmdbNativeCostVectors {
 			} else {
 				total = total.plus(branchAccess(probe, role, keys, hitting, prefixHigh));
 			}
-			if (emitRows && order[b] instanceof PatternPlan) {
+			if (order[b] instanceof PatternPlan) {
 				// Every raw role opens once per uncached hit or miss; ENUM may reopen a hit for promotion.
 				// Positive slices pay whole opens while retention refusal keeps the raw-prefix ceiling.
 				if (Double.isFinite(rawOpens) && rawOpens >= 0D && Double.isFinite(prefixRows) && prefixRows >= 0D) {
@@ -951,7 +974,7 @@ final class LmdbNativeCostVectors {
 			}
 			if (role == BranchRole.ENUM) {
 				double rowsPerKey = depth.rowsPerKey();
-				if (!emitRows || !(order[b] instanceof PatternPlan)) {
+				if (!(order[b] instanceof PatternPlan)) {
 					total = total.plus(LmdbNativeCostVector.bounds(Feature.BATCH_ROW, 0D, multiply(hitting, rowsPerKey),
 							Math.max(multiply(hitting, rowsPerKey),
 									LmdbNativeCostVector.upperMultiply(prefixHigh, rowsHigh))));
@@ -977,7 +1000,16 @@ final class LmdbNativeCostVectors {
 
 	/** A predicate may widen the memo key beyond the child pattern's measured join-key domain. */
 	private static double rowBranchKeys(LmdbNativeFanOutFacts.Depth depth, double prefixRows,
-			LmdbNativeFactorizedRows physical, int branchIndex, RowState row) {
+			LmdbNativeFactorizedRows physical, int branchIndex, RowState row, boolean enumerate) {
+		if (enumerate && depth.child() instanceof PatternPlan pattern) {
+			// collectEnum skips both its first-visit marker and promotion for shared adjacency runs.
+			// Every prefix row collects again, while COUNT/EXISTS still retain their scalar result.
+			LmdbNativeAccessFacts access = LmdbNativeAccessFacts.forPattern(pattern, row.source);
+			if (access != null && access.quote(pattern.physicalMask(depth.maskBefore()))
+					.selectedSource() == LmdbNativeAccessFacts.Source.ADJACENCY) {
+				return prefixRows;
+			}
+		}
 		if (physical != null) {
 			long knownKeyMask = depth.child().producedMask() | row.boundMask();
 			for (int slot : physical.branches[branchIndex].keySlots) {
@@ -991,7 +1023,7 @@ final class LmdbNativeCostVectors {
 
 	/** Price predicates where the selected cursor evaluates them, including repeated ENUM promotion scans. */
 	private static LmdbNativeCostVector factorizedRowFilters(LmdbNativeFactorizedRows physical,
-			LmdbNativeFanOutFacts facts, RowState row, boolean emitRows) {
+			LmdbNativeFanOutFacts facts, RowState row) {
 		LmdbNativeCostVector work = LmdbNativeCostVector.zero();
 		LmdbNativeWork.RowBounds prefixBounds = LmdbNativeWork.RowBounds.ONE;
 		double prefixRows = 1D;
@@ -1021,10 +1053,11 @@ final class LmdbNativeCostVectors {
 				continue;
 			}
 			LmdbNativeFanOutFacts.Depth depth = facts.depth(physical.flatCount + b);
-			double keys = rowBranchKeys(depth, prefixRows, physical, b, row);
+			double keys = rowBranchKeys(depth, prefixRows, physical, b, row,
+					branch.role == LmdbNativeFactorizedRows.ROLE_ENUM);
 			double hitting = multiply(keys, depth.hitProbability());
 			double collections = hitting;
-			if (emitRows && branch.role == LmdbNativeFactorizedRows.ROLE_ENUM && branch.pattern != null) {
+			if (branch.role == LmdbNativeFactorizedRows.ROLE_ENUM && branch.pattern != null) {
 				double promotions = Math.min(hitting, Math.max(0D, prefixRows - keys) * depth.hitProbability());
 				collections = Math.min(Double.MAX_VALUE, hitting + promotions);
 			}

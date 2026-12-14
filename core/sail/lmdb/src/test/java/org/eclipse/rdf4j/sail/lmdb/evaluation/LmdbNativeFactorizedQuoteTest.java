@@ -299,14 +299,13 @@ class LmdbNativeFactorizedQuoteTest {
 	@Test
 	void anOrderedFactorizedSortPacksAndSortsThePrefixRowsThenExpandsEveryRow() {
 		LmdbNativeCostVector quote = orderedQuote(Long.MAX_VALUE);
-		// a batch row per prefix row from the chain, the branch values packed per key, and every prefix row packed
-		// into the sort buffer; nothing per joined row
-		assertThat(quote.expected(Feature.BATCH_ROW)).isEqualTo(9_000D + 3_000D * 3D + 9_000D);
+		// Prefix production, first and promotion collections, packed prefixes, and a copied payload per prefix.
+		assertThat(quote.expected(Feature.BATCH_ROW)).isEqualTo(9_000D + 6_000D * 3D + 9_000D + 9_000D * 3D);
 		assertThat(quote.expected(Feature.SORT_N_LOG2_N)).isEqualTo(9_000D * (Math.log(9_000D) / Math.log(2D)));
 		// every logical row is generated from the sorted prefix
 		assertThat(quote.expected(Feature.GENERATED_ROW)).isEqualTo(27_000D);
 		assertThat(quote.expected(Feature.INDEX_SEEK))
-				.isEqualTo(prefix().expected(Feature.INDEX_SEEK) + 3_000D * probe().expected(Feature.INDEX_SEEK));
+				.isEqualTo(prefix().expected(Feature.INDEX_SEEK) + 6_000D * probe().expected(Feature.INDEX_SEEK));
 	}
 
 	@Test
@@ -314,6 +313,8 @@ class LmdbNativeFactorizedQuoteTest {
 		LmdbNativeCostVector quote = orderedQuote(10L);
 		assertThat(quote.expected(Feature.SORT_N_LOG2_N)).isEqualTo(9_000D * (Math.log(10D) / Math.log(2D)));
 		assertThat(quote.expected(Feature.GENERATED_ROW)).isEqualTo(10D);
-		assertThat(quote.expected(Feature.BATCH_ROW)).isEqualTo(9_000D + 3_000D * 3D + 9_000D);
+		// Uniform arrival ranks copy payloads for the first ten rows and each later heap admission.
+		double admitted = 10D * (1D + Math.log(9_000D / 10D));
+		assertThat(quote.expected(Feature.BATCH_ROW)).isEqualTo(9_000D + 6_000D * 3D + 9_000D + admitted * 3D);
 	}
 }
