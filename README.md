@@ -24,9 +24,20 @@ RDF4J is a multi-module [maven](https://maven.apache.org/index.html) project. It
 - `mvn verify` - compiles and runs all tests
 - `mvn package` - compiles, tests, and packages all modules
 - `mvn install` - compiles, tests, packages, and installs all artifacts in the local maven repository
-- `mvn -Pquick install` - compiles, packages and installs everything (skipping test execution)
+- `mvn -Pquick install` - compiles all main and test sources, packages and installs module artifacts (skipping test execution)
 
 These commands can be run from the project root to execute on the entire project or (if you're only interested in working with a particular module) from any module's subdirectory. 
+
+The quick profile still compiles all tests and generates their benchmark harnesses. It skips the optional standalone shaded benchmark archives by default. To create those archives, use either:
+
+- `mvn -Pquick,benchmarks package` - builds benchmark assemblies, including `testsuites/benchmark/target/rdf4j-benchmark.jar`.
+- `mvn -Pquick -Drdf4j.skipBenchmarkPackaging=false package` - builds just the standalone shaded benchmark archives without enabling the other benchmark assemblies.
+
+Enabling integration tests with `-DskipITs=false` also restores these archives by default. An older standalone archive can remain in `target` after a build without `clean`; rebuild it with one of the options above before using it.
+
+Quick builds retain the complete Server, Workbench and distribution archives, including the compiled frontend. They avoid recompressing embedded JARs, so WARs and distribution ZIPs can be larger than in a regular build. The OSGi bundle is compressed once, after merging its service descriptors.
+
+To use Maven's parallel reactor for a local build, try `mvn -T1C -Pquick clean install`. The appropriate thread count depends on available CPU and memory.
 
 To build the full RDF4J project, including onejar and SDK files and full aggregated javadoc, from source, run:
 

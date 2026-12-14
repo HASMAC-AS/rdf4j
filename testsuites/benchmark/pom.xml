@@ -176,6 +176,9 @@
 						</goals>
 						<configuration>
 							<finalName>rdf4j-benchmark</finalName>
+							<skip>${rdf4j.skipBenchmarkPackaging}</skip>
+							<!-- The standalone launcher does not replace the thin artifact installed by Maven. -->
+							<createDependencyReducedPom>false</createDependencyReducedPom>
 							<!-- Dependency signatures cover their original manifests and cannot validate the shaded jar. -->
 							<filters>
 								<filter>

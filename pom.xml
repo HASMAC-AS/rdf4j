@@ -107,6 +107,7 @@
 		<rdf4j.test.outputDirectory>${project.build.directory}</rdf4j.test.outputDirectory>
 		<rdf4j.test.tmpDirectory>${project.build.directory}/tmp</rdf4j.test.tmpDirectory>
 		<skipTests>false</skipTests>
+		<rdf4j.skipBenchmarkPackaging>false</rdf4j.skipBenchmarkPackaging>
 		<argLine />
 	</properties>
 	<profiles>
@@ -340,10 +341,43 @@
 			<properties>
 				<skipTests>true</skipTests>
 				<skipITs>true</skipITs>
+				<!-- The benchmark integration tests launch the shaded archive. -->
+				<rdf4j.skipBenchmarkPackaging>${skipITs}</rdf4j.skipBenchmarkPackaging>
 				<formatter.skip>true</formatter.skip>
 				<impsort.skip>true</impsort.skip>
 				<japicmp.skip>true</japicmp.skip>
 				<enforcer.skip>true</enforcer.skip>
+			</properties>
+			<build>
+				<pluginManagement>
+					<plugins>
+						<!-- Keep all WARs and distributions while avoiding repeated compression. -->
+						<plugin>
+							<groupId>org.apache.maven.plugins</groupId>
+							<artifactId>maven-war-plugin</artifactId>
+							<configuration>
+								<archive>
+									<!-- Configure Maven Archiver directly: it overrides the WAR plugin's setting. -->
+									<recompressAddedZips>false</recompressAddedZips>
+								</archive>
+							</configuration>
+						</plugin>
+						<plugin>
+							<groupId>org.apache.maven.plugins</groupId>
+							<artifactId>maven-assembly-plugin</artifactId>
+							<configuration>
+								<recompressZippedFiles>false</recompressZippedFiles>
+							</configuration>
+						</plugin>
+					</plugins>
+				</pluginManagement>
+			</build>
+		</profile>
+		<profile>
+			<!-- Restore standalone benchmark archives when this profile is combined with quick. -->
+			<id>benchmarks</id>
+			<properties>
+				<rdf4j.skipBenchmarkPackaging>false</rdf4j.skipBenchmarkPackaging>
 			</properties>
 		</profile>
 		<profile>

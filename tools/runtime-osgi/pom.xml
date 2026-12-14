@@ -11,12 +11,22 @@
 	<name>RDF4J: Runtime - OSGi</name>
 	<description>OSGi Runtime dependencies for an RDF4J application</description>
 	<properties>
+		<rdf4j.osgi.intermediateCompression>DEFLATE</rdf4j.osgi.intermediateCompression>
 		<serviceresources.basedir>${project.build.directory}/serviceResources</serviceresources.basedir>
 		<serviceresources.raw.dir>${serviceresources.basedir}/raw</serviceresources.raw.dir>
 		<serviceresources.raw.jar>${serviceresources.raw.dir}/raw-service-resources.jar</serviceresources.raw.jar>
 		<serviceresources.fixed.dir>${serviceresources.basedir}/fixed</serviceresources.fixed.dir>
 		<jarToEnhance>${project.build.directory}/${project.artifactId}-${project.version}.jar</jarToEnhance>
 	</properties>
+	<profiles>
+		<profile>
+			<id>quick</id>
+			<properties>
+				<!-- Ant compresses the final bundle after adding the merged service descriptors. -->
+				<rdf4j.osgi.intermediateCompression>STORE</rdf4j.osgi.intermediateCompression>
+			</properties>
+		</profile>
+	</profiles>
 	<dependencies>
 		<dependency>
 			<groupId>${project.groupId}</groupId>
@@ -42,6 +52,7 @@
 				<configuration>
 					<remoteOBR>NONE</remoteOBR>
 					<instructions>
+						<_compression>${rdf4j.osgi.intermediateCompression}</_compression>
 						<Bundle-SymbolicName>org.eclipse.rdf4j</Bundle-SymbolicName>
 						<Export-Package>!*text-base,!*prop-base,org.eclipse.rdf4j.*</Export-Package>
 						<Import-Package>org.slf4j.*, javax.*;resolution:=optional, org.apache.*;resolution:=optional, org.springframework.*;resolution:=optional, org.locationtech;resolution:=optional, org.elasticsearch;resolution:=optional, ch.qos.logback;resolution:=optional, *</Import-Package>
