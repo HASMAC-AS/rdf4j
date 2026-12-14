@@ -1472,24 +1472,29 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 	}
 
 	/**
-	 * The leapfrog join priced level by level ({@link LmdbNativeLeapfrogQuote}) with a group update per core row; the
-	 * set-at-a-time form with an update per joined row stays the ceiling when a frontier size is unknown.
+	 * The group table drains the complete leapfrog input before returning any result. Serial weighted rows guide
+	 * expected updates; parallel publication and scalar fallback retain the logical bag as their update ceiling.
 	 */
 	private LmdbNativeCostQuote wcojQuote(RowState row) {
 		double groups = groupSlots.length == 0 ? 1D : Double.NaN;
 		LmdbNativeLeapfrogQuote.Quote quote = LmdbNativeLeapfrogQuote
 				.quote(LmdbNativeLeapfrogJoin.shape(arg, row.boundMask()), row, row.boundMask());
-		if (quote != null) {
-			return LmdbNativeCostQuote.streaming(quote.vector()
-					.plus(LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.GROUP_UPDATE, quote.rows())),
-					groups);
-		}
-		return LmdbNativeCostQuote.streaming(
-				LmdbNativeCostVectors.setAtATime(arg, row, row.boundMask(),
+		LmdbNativeWork.RowBounds bounds = quote == null
+				? LmdbNativeCostVectors.rowBounds(arg, row, row.boundMask())
+				: quote.bounds();
+		double updates = quote == null ? LmdbNativeJoinInputCost.expectedRows(arg, row, row.boundMask())
+				: quote.physicalRows();
+		LmdbNativeCostVector input = quote == null
+				? LmdbNativeCostVectors.setAtATime(arg, row, row.boundMask(),
 						LmdbNativeCostVector.Feature.INTERPRETED_ROW)
-						.plus(LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.GROUP_UPDATE,
-								LmdbNativeWork.rowsOut(arg, row, row.boundMask()))),
-				groups);
+				: quote.vector();
+		LmdbNativeCostQuote cost = new LmdbNativeCostQuote(input.plus(LmdbNativeCostVectors.boundedRows(
+				LmdbNativeCostVector.Feature.GROUP_UPDATE, updates, bounds)), LmdbNativeCostVector.zero(),
+				groups, false, false).withInputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));
+		if (groupSlots.length != 0 && bounds.high() == 0D) {
+			return cost.withOutputRows(0D).withProvenEmptyOutput();
+		}
+		return cost;
 	}
 
 	private List<BindingSet> evaluateWcoj(RowState row) {
