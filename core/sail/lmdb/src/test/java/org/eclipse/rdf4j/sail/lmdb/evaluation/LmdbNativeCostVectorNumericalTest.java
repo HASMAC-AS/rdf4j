@@ -57,6 +57,14 @@ class LmdbNativeCostVectorNumericalTest {
 	}
 
 	@Test
+	void unknownInputCardinalityStillPaysTheKnownPerRowMultiplicity() {
+		LmdbNativeCostVector vector = LmdbNativeCostVectors.perRowProduct(Feature.MEMBERSHIP_TEST,
+				Double.NaN, 8D, LmdbNativeCostVectorsTest.row(1000L));
+		assertThat(vector.expected(Feature.MEMBERSHIP_TEST)).isEqualTo(4000D);
+		assertThat(vector.high(Feature.MEMBERSHIP_TEST)).isPositive().isInfinite();
+	}
+
+	@Test
 	void anInfiniteRowCountRemainsUnpricedInsteadOfAbortingAdmission() {
 		LmdbNativeCostVector vector = LmdbNativeCostVectors.perRow(Feature.GENERATED_ROW,
 				Double.POSITIVE_INFINITY);

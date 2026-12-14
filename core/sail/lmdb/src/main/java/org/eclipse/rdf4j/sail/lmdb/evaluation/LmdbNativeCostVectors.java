@@ -114,10 +114,11 @@ final class LmdbNativeCostVectors {
 		if (repetitions == 0D) {
 			return LmdbNativeCostVector.zero();
 		}
-		if (!Double.isFinite(rows) || !Double.isFinite(repetitions)) {
-			return perRow(feature, multiply(rows, repetitions), row);
+		if (Double.isFinite(repetitions)) {
+			// Keep the known per-row multiplicity even when the input population needs a sweep estimate.
+			return perRow(feature, rows, row).scale(repetitions);
 		}
-		return perRow(feature, rows, row).scale(repetitions);
+		return perRow(feature, multiply(rows, repetitions), row);
 	}
 
 	/** The same estimate as a work interval whose middle is the expectation, for proposals that quote intervals. */
