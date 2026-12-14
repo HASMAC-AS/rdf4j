@@ -2227,6 +2227,9 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		LmdbNativeStrategyProposal<NativeUnorderedInput> wrapped = producer.map(
 				cursor -> acceptBatch(row, cursor, capacity, producer.tag), producer.tag);
 		LmdbNativeCostQuote quote = producer.costQuote();
+		if (quote != null && quote.outputProvenEmpty()) {
+			return wrapped;
+		}
 		if (quote != null && ordinaryBatch && distinct) {
 			quote = unorderedRootConsumerQuote(quote, quote.outputRows(), multiJoin.derivedPlan(row).order, row,
 					capacity, LmdbNativeCostVectors.rowBounds(multiJoin, row, row.boundMask()).high());
@@ -2236,7 +2239,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 					LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION, quote.outputRows(),
 					LmdbNativeCostVectors.rowBounds(multiJoin, row, row.boundMask()));
 			quote = new LmdbNativeCostQuote(quote.startup(), quote.streaming().plus(materialization),
-					quote.outputRows(), quote.ordered(), quote.distinct(), quote.chunked());
+					quote.outputRows(), quote.ordered(), quote.distinct(), quote.chunked(), quote.inputSpread(), quote.outputProvenEmpty());
 		}
 		return wrapped.withOptionalCostQuote(quote);
 	}
@@ -2254,7 +2257,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 
 	private LmdbNativeCostQuote unorderedRootConsumerQuote(LmdbNativeCostQuote quote, double physicalRows,
 			SlotPlan[] producerOrder, RowState row, int consumerBatchSize, double physicalRowsHigh) {
-		if (orderSlots.length != 0) {
+		if (orderSlots.length != 0 || quote.outputProvenEmpty()) {
 			return quote;
 		}
 		double demand = row.demand.rows();
@@ -2266,7 +2269,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 					LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION, quote.outputRows(),
 					new LmdbNativeWork.RowBounds(0D, physicalRowsHigh));
 			return new LmdbNativeCostQuote(quote.startup(), quote.streaming().plus(materialization), quote.outputRows(),
-					quote.ordered(), quote.distinct(), quote.chunked());
+					quote.ordered(), quote.distinct(), quote.chunked(), quote.inputSpread(), quote.outputProvenEmpty());
 		}
 		double inputs = Double.isFinite(physicalRows) && physicalRows >= 0D ? physicalRows : quote.outputRows();
 		if (distinct && offset == 0L && limit == 1L) {
@@ -2284,7 +2287,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 					.plus(LmdbNativeCostVector.bounds(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION,
 							0D, empty ? 0D : 1D, 1D));
 			return new LmdbNativeCostQuote(quote.startup().plus(firstConsumer), quote.streaming(), quote.outputRows(),
-					quote.ordered(), quote.distinct(), quote.chunked());
+					quote.ordered(), quote.distinct(), quote.chunked(), quote.inputSpread(), quote.outputProvenEmpty());
 		}
 		// A sampled logical output estimate is not the physical producer's ceiling. Factorized plans carry
 		// their raw-prefix/ordinary-suffix bound explicitly, without changing logical demand or expected work.
@@ -2310,7 +2313,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		consumer = consumer.plus(LmdbNativeCostVector.bounds(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION,
 				0D, emitted, Math.max(ceiling, emitted)));
 		return new LmdbNativeCostQuote(quote.startup(), quote.streaming().plus(consumer), quote.outputRows(),
-				quote.ordered(), quote.distinct(), quote.chunked());
+				quote.ordered(), quote.distinct(), quote.chunked(), quote.inputSpread(), quote.outputProvenEmpty());
 	}
 
 	/** Retained key domains from the first producer of each slot; missing or nullable domains remain unknown. */
@@ -2517,6 +2520,9 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			return proposal;
 		}
 		LmdbNativeCostQuote quote = proposal.costQuote();
+		if (quote.outputProvenEmpty()) {
+			return proposal;
+		}
 		LmdbNativeWork.RowBounds population = LmdbNativeCostVectors.rowBounds(arg, row, row.boundMask());
 		boolean firstKey = offset == 0L && limit == 1L;
 		// A scalar cursor exposes one input at a time; a direct batch filters all selected inputs before
