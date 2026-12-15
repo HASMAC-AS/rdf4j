@@ -94,13 +94,20 @@ class LmdbNativeLeapfrogStreamingCostTest {
 
 	@Test
 	void materializedKeyedFrontiersCopyEveryContextBeforeDeduplication() throws IOException {
+		Run singleContext = execute(false, 1);
 		Run materialized = execute(false, 2);
+		assertThat(singleContext.bag).isEqualTo(Map.of(100L, 1L, 101L, 1L, 102L, 1L, 103L, 1L));
 		assertThat(materialized.bag).isEqualTo(Map.of(100L, 2L, 101L, 2L, 102L, 2L, 103L, 2L));
+		assertThat(singleContext.copiedNeighbors).isEqualTo(16);
 		assertThat(materialized.copiedNeighbors).as("eight closing-edge quads plus twelve other keyed neighbors")
 				.isEqualTo(20);
 		assertThat(materialized.quote.vector().expected(Feature.BATCH_ROW))
 				.as("materialization copies raw keyed neighbors as well as the four root-directory values")
 				.isGreaterThanOrEqualTo(materialized.copiedNeighbors + 4D);
+		assertThat(materialized.quote.vector().expected(Feature.BATCH_ROW)
+				- singleContext.quote.vector().expected(Feature.BATCH_ROW))
+						.as("the unchanged distinct intersections cannot hide the four extra raw context copies")
+						.isGreaterThanOrEqualTo(materialized.copiedNeighbors - singleContext.copiedNeighbors);
 	}
 
 	private static Run execute(boolean streaming) throws IOException {

@@ -160,6 +160,7 @@ final class LmdbNativeLeapfrogQuote {
 			long bit = 1L << order[d];
 			int[] memberOrder = memberOrder(patterns, bit);
 			double[] frontiers = new double[patterns.length];
+			double[] frontierHighs = new double[patterns.length];
 			double domain = 1D;
 			double smallest = Double.POSITIVE_INFINITY;
 			double intersectionHigh = Double.POSITIVE_INFINITY;
@@ -181,7 +182,8 @@ final class LmdbNativeLeapfrogQuote {
 				// duplicate quads, which still pay scanning, copying and sorting.
 				double frontier = Double.isFinite(keys.expected()) ? Math.min(rows, keys.expected()) : rows;
 				double frontierHigh = Math.min(rowBounds.high(), keys.high());
-				frontiers[members++] = frontier;
+				frontiers[members] = frontier;
+				frontierHighs[members++] = frontierHigh;
 				smallest = Math.min(smallest, frontier);
 				intersectionHigh = Math.min(intersectionHigh, frontierHigh);
 				comparisonHigh = LmdbNativeCostVector.upperAdd(comparisonHigh,
@@ -237,6 +239,21 @@ final class LmdbNativeLeapfrogQuote {
 			work.add(occurrences(Feature.MEMBERSHIP_TEST,
 					multiply(multiply(levelEntries, smallest), members - 1D),
 					members == 1 ? 0D : upper(levelEntriesHigh, comparisonHigh)), levelEntries);
+			// The first member's array seeds the level. Every subsequent merge materializes a new value/count
+			// frontier independently of the cached source arrays. Count one row per intermediate value, rather
+			// than pricing individual primitive array allocations or stores as complete batch rows.
+			double merged = frontiers[0];
+			double mergedHigh = frontierHighs[0];
+			double materialized = 0D;
+			double materializedHigh = 0D;
+			for (int i = 1; i < members; i++) {
+				merged *= frontiers[i] / domain;
+				mergedHigh = Math.min(mergedHigh, frontierHighs[i]);
+				materialized = Math.min(Double.MAX_VALUE, materialized + merged);
+				materializedHigh = LmdbNativeCostVector.upperAdd(materializedHigh, mergedHigh);
+			}
+			work.add(occurrences(Feature.BATCH_ROW, multiply(levelEntries, materialized),
+					upper(levelEntriesHigh, materializedHigh)), levelEntries);
 			tuples = multiply(tuples, Math.min(intersectionHigh, intersection));
 			tupleHigh = upper(tupleHigh, intersectionHigh);
 			prefixes[d] = tuples;
