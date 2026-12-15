@@ -99,12 +99,15 @@ objects. Unrestricted counts preserve copies of the same SPO in different contex
 metadata, including common-context spans, while retaining every matching quad. A set-membership Boolean would be
 incorrect for a leaf whose matches have multiple context copies.
 
-The root IDs determine a common affine coordinate grid. Unlike the path arithmetic domain, this grid may contain
-holes: predicate-presence bits prove membership. Positive, strictly ascending keys and shared trailing zero bits make
-the mapping injective. Excessively wide grids decline. Every coordinate code is below `2^24` (at most `2^24`
-coordinates), and their span must be less than four times the sum of physical root counts.
+The root IDs determine a common coordinate grid. Unlike the path arithmetic domain, this grid may contain holes:
+predicate-presence bits prove membership. Positive, strictly ascending keys first try a shared affine shift.
+If that grid is too wide, the union of `key XOR minimum` across all captured keys proves exactly which absolute bit
+positions ever vary. Deleting the invariant positions preserves the highest differing bit of any pair, so it preserves
+both identity and order without assuming a persisted term-tag layout. Both mappings require coordinates below
+`2^24` and a span less than four times the sum of physical root counts; a still-wide grid declines.
 
-Each predicate has a presence bitmap. A count column is dense when roots occupy at least one quarter of the grid;
+Each predicate has a presence bitmap. A full column reuses its captured degree array because sorted position equals
+coordinate. A partially populated count column is dense when roots occupy at least one quarter of the grid;
 otherwise it retains compact counts indexed by bitmap rank. Per-word rank prefixes use unsigned shorts through
 65,535 roots, then integers. All required presence words are intersected before any count product is formed. This
 prevents a missing late leaf from causing an overflow in a result that is actually empty. Surviving root products and

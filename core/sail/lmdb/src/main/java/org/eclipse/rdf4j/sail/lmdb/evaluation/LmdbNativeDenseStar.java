@@ -24,8 +24,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.Cont
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
- * Exact zero-column bag projection for required independent stars. A proven common affine root coordinate aligns
- * predicate-presence words and degree columns; no object payload or RDF Value is materialized. The affine envelope
+ * Exact zero-column bag projection for required independent stars. A proven common root coordinate aligns
+ * predicate-presence words and degree columns; no object payload or RDF Value is materialized. The coordinate grid
  * may contain holes: only the presence words prove membership. All temporary arrays belong to this one optional
  * projection and are released before its scalar multiplicity escapes.
  */
@@ -132,19 +132,27 @@ final class LmdbNativeDenseStar {
 					base = Math.min(base, data[i].keys[0]);
 					maximum = Math.max(maximum, data[i].keys[data[i].size - 1]);
 				}
-				// Every admitted source key is positive. Common zero low bits prove an exact coordinate grid;
-				// presence remains authoritative for holes, so no range is mistaken for an RDF term domain.
-				long differences = 0L;
+				// Every admitted key is positive. Preserve the cheap shift when it produces a compact grid.
+				long varyingBits = 0L;
 				for (RootData column : data) {
 					for (int i = 0; i < column.size; i++) {
 						cancellation.poll();
-						differences |= column.keys[i] - base;
+						varyingBits |= column.keys[i] ^ base;
 					}
 				}
-				int shift = differences == 0L ? 0 : Long.numberOfTrailingZeros(differences);
+				int shift = varyingBits == 0L ? 0 : Long.numberOfTrailingZeros(varyingBits);
 				long span = (maximum - base) >>> shift;
+				long packMask = 0L;
 				if (span >= MAX_COORDINATES || span >= 4L * roots) {
-					return null;
+					// Mixed term kinds can leave invariant bits above a varying low tag bit. Dropping only
+					// bits common to ALL observed keys preserves their highest differing bit, hence both
+					// identity and order. No persisted tag layout is assumed. Holes still require presence.
+					packMask = varyingBits;
+					base = Long.compress(base, packMask);
+					span = Long.compress(maximum, packMask) - base;
+					if (span >= MAX_COORDINATES || span >= 4L * roots) {
+						return null;
+					}
 				}
 				int coordinates = (int) span + 1;
 				int words = (coordinates + 63) >>> 6;
@@ -163,7 +171,7 @@ final class LmdbNativeDenseStar {
 				Column[] columns = new Column[data.length];
 				int ranked = 0;
 				for (int i = 0; i < columns.length; i++) {
-					columns[i] = new Column(data[i], base, shift, coordinates, cancellation);
+					columns[i] = new Column(data[i], base, shift, packMask, coordinates, cancellation);
 					ranked += columns[i].denseCounts == null ? 1 : 0;
 				}
 				long total = 0L;
@@ -362,7 +370,7 @@ final class LmdbNativeDenseStar {
 		final short[] shortPrefix;
 		final int[] intPrefix;
 
-		Column(RootData data, long base, int shift, int coordinates, CursorCancellation cancellation) {
+		Column(RootData data, long base, int shift, long packMask, int coordinates, CursorCancellation cancellation) {
 			presence = new long[(coordinates + 63) >>> 6];
 			// Capture proved strict order and every key maps injectively into this grid. A full column thus
 			// already has degree[code] at counts[code], even when context filtering shortened the input.
@@ -385,7 +393,8 @@ final class LmdbNativeDenseStar {
 			intPrefix = !dense && shortPrefix == null ? new int[presence.length] : null;
 			for (int i = 0; i < data.size; i++) {
 				cancellation.poll();
-				int code = (int) ((data.keys[i] - base) >>> shift);
+				int code = packMask == 0L ? (int) ((data.keys[i] - base) >>> shift)
+						: (int) (Long.compress(data.keys[i], packMask) - base);
 				presence[code >>> 6] |= 1L << code;
 				if (dense) {
 					denseCounts[code] = data.counts[i];

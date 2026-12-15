@@ -178,6 +178,27 @@ class LmdbNativeDenseIdExecutionTest {
 	}
 
 	@Test
+	void automaticStarCountPacksMixedIriAndBlankNodeRoots() throws Exception {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory factory = connection.getValueFactory();
+			var subject = factory.createBNode("mixedRoot");
+			IRI graph = factory.createIRI(EX, "main");
+			connection.begin();
+			for (String predicate : new String[] { "left", "middle", "right", "tail" }) {
+				connection.add(subject, factory.createIRI(EX, predicate), factory.createIRI(EX, "blankLeaf"), graph);
+			}
+			connection.commit();
+		}
+		assertTrue(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS));
+		Map<BindingSet, Long> actual = bag(STAR_QUERY, null);
+		assertEquals(genericBag(STAR_QUERY), actual);
+		assertEquals(STAR_ROOTS * 24L + 1L, count(actual));
+		GenericPlanNode explanation = telemetry(STAR_QUERY, null);
+		assertTrue(maximumMetric(explanation, STAR_METRIC) > 0,
+				() -> "a different root kind need not force a full join restart:\n" + explanation);
+	}
+
+	@Test
 	void automaticStarCountsUseSharedCoordinates() {
 		Map<BindingSet, Long> expected = genericBag(STAR_QUERY);
 		Map<BindingSet, Long> actual = bag(STAR_QUERY, null);

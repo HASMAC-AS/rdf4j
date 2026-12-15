@@ -84,6 +84,34 @@ class LmdbNativeDenseStarTest {
 	}
 
 	@Test
+	void interleavedRootKindsKeepDistinctKeysWhenPackingAnOtherwiseWideGrid() throws Exception {
+		ColumnData[] data = new ColumnData[4];
+		for (int i = 0; i < data.length; i++) {
+			int column = i;
+			data[i] = new ColumnData(512, row -> {
+				// The same high ordinal is not an identity proof: every third root has a different
+				// tag on the last predicate, so those rows must be absent from the intersection.
+				long tag = (row & 1) == 0 ? 6L : 2L;
+				return ((row + 1L) << 7) | (column == 3 && row % 3 == 0 ? 8L - tag : tag);
+			}, row -> column + 1L, -1L, false);
+		}
+		try (Fixture fixture = new Fixture(data, ContextConstraint.UNRESTRICTED, 1L << 20)) {
+			assertEquals(341L * 24L, fixture.count());
+		}
+	}
+
+	@Test
+	void aWideGridWithNoInvariantBitPositionsStillDeclines() throws Exception {
+		ColumnData data = new ColumnData(512, i -> i == 511 ? Long.MAX_VALUE : i + 1L, i -> 1L, -1L, false);
+		try (Fixture fixture = new Fixture(repeat(data), ContextConstraint.UNRESTRICTED, 1L << 20)) {
+			assertNull(LmdbNativeDenseStar.tryOpen(fixture.plan, fixture.row));
+			assertEquals(0L, fixture.manager.usedBytes());
+			assertEquals(fixture.openedCursors, fixture.closedCursors);
+			verify(fixture.probe).close();
+		}
+	}
+
+	@Test
 	void sparseHolesAndWordBoundariesKeepExactDegreeRank() throws Exception {
 		ColumnData[] data = new ColumnData[4];
 		for (int column = 0; column < data.length; column++) {
