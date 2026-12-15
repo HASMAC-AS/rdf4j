@@ -65,8 +65,8 @@ final class LmdbNativeLeapfrogQuote {
 			if (Double.isNaN(rows)) {
 				return null;
 			}
-			work.add(repeated(LmdbNativePlanExecutionProfile.profile(child, row, mask,
-					LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL), physical, bounds.high()), physical);
+			work.cursor(child, repeated(LmdbNativePlanExecutionProfile.profile(child, row, mask,
+					LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL), physical, bounds.high()), physical, rows);
 			bounds = LmdbNativeCostVectors.productBounds(bounds, LmdbNativeCostVectors.rowBounds(child, row, mask));
 			logical = multiply(logical, rows);
 			physical = multiply(physical, rows);
@@ -91,8 +91,8 @@ final class LmdbNativeLeapfrogQuote {
 				return null;
 			}
 			double probes = SlotPlan.encounterOrderReplaySafe(child) ? physical : logical;
-			work.add(repeated(LmdbNativePlanExecutionProfile.profile(child, row, mask,
-					LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL), probes, bounds.high()), probes);
+			work.cursor(child, repeated(LmdbNativePlanExecutionProfile.profile(child, row, mask,
+					LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL), probes, bounds.high()), probes, rows);
 			bounds = LmdbNativeCostVectors.productBounds(bounds, LmdbNativeCostVectors.rowBounds(child, row, mask));
 			logical = multiply(logical, rows);
 			physical = multiply(probes, rows);
@@ -466,6 +466,23 @@ final class LmdbNativeLeapfrogQuote {
 	private static final class Preparation {
 		private LmdbNativeCostVector startup = LmdbNativeCostVector.zero();
 		private ChunkedWork chunks;
+
+		/** Unsorted scalar leaves advance one result at a time; a spill sort retains its complete input preparation. */
+		void cursor(SlotPlan child, LmdbNativeCostVector work, double opens, double rows) {
+			if (!(child instanceof PatternPlan || child instanceof MultiValuePatternPlan || child instanceof ValuesPlan)
+					|| work.high(Feature.SORT_N_LOG2_N) > 0D) {
+				add(work, opens);
+				return;
+			}
+			var opening = LmdbNativeCostVector.builder();
+			var emitted = LmdbNativeCostVector.builder();
+			for (Feature feature : Feature.values()) {
+				var destination = feature == Feature.INDEX_SEEK || feature == Feature.SORT_N_LOG2_N ? opening : emitted;
+				destination.add(feature, work.low(feature), work.expected(feature), work.high(feature));
+			}
+			add(opening.build(), opens);
+			add(emitted.build(), multiply(opens, rows));
+		}
 
 		void add(LmdbNativeCostVector work, double roots) {
 			add(work, roots, 1);

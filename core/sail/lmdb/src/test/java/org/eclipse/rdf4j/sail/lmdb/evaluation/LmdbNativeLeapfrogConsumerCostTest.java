@@ -111,6 +111,37 @@ class LmdbNativeLeapfrogConsumerCostTest {
 		}
 	}
 
+	@Test
+	void aStreamingBeforeStageDoesNotConsumeEveryValuesRowForOneResult() {
+		RowState row = row(100_000L, 3D, 3_000L);
+		try {
+			ValuesRow[] values = new ValuesRow[100];
+			for (int i = 0; i < values.length; i++) {
+				values[i] = new ValuesRow(new int[] { 3 }, new long[] { i + 1L });
+			}
+			ValuesPlan before = new ValuesPlan(values);
+			SlotPlan[] children = new SlotPlan[4];
+			children[0] = before;
+			System.arraycopy(triangle(100_000L, 9_000D), 0, children, 1, 3);
+			MultiJoinPlan input = new MultiJoinPlan(children, new MaskedFilter[0]);
+			LmdbNativeLeapfrogJoin.Shape shape = LmdbNativeLeapfrogJoin.shape(input, 0L);
+			assertThat(shape).as("the real registry recognizes the cyclic core and ordinary VALUES stage").isNotNull();
+			assertThat(shape.before()).containsExactly(before);
+			LmdbNativeLeapfrogQuote.Quote physical = LmdbNativeLeapfrogQuote.quote(shape, row, 0L);
+			assertThat(physical).isNotNull();
+			LmdbNativeCostQuote quote = physical.rowQuote();
+			assertThat(quote.outputRows()).isGreaterThan(1D);
+			assertThat(quote.forSlice(1D).expected(Feature.INTERPRETED_ROW))
+					.as("VALUES emits one scalar at a time; only frontier preparation is indivisible")
+					.isLessThan(10D);
+			assertThat(quote.forSlice(1D).high(Feature.INTERPRETED_ROW))
+					.as("the first successful result can still follow every rejected outer value")
+					.isEqualTo(quote.total().high(Feature.INTERPRETED_ROW));
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
 	private static LmdbNativeCostQuote groupQuote(RowState row, PatternPlan[] triangle) throws Exception {
 		MultiJoinPlan input = new MultiJoinPlan(triangle, new MaskedFilter[0]);
 		assertThat(LmdbNativeLeapfrogJoin.shape(input, 0L)).isNotNull();
