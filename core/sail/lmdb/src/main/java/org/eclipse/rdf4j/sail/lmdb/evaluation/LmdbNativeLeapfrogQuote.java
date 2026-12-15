@@ -158,6 +158,7 @@ final class LmdbNativeLeapfrogQuote {
 		long mask = boundMask;
 		for (int d = 0; d < order.length; d++) {
 			long bit = 1L << order[d];
+			int[] memberOrder = memberOrder(patterns, bit);
 			double[] frontiers = new double[patterns.length];
 			double domain = 1D;
 			double smallest = Double.POSITIVE_INFINITY;
@@ -166,11 +167,8 @@ final class LmdbNativeLeapfrogQuote {
 			int members = 0;
 			double levelEntries = multiply(entries, tuples);
 			double levelEntriesHigh = upper(entryBounds.high(), tupleHigh);
-			for (int p = 0; p < patterns.length; p++) {
+			for (int p : memberOrder) {
 				PatternPlan member = patterns[p];
-				if ((member.producedMask() & bit) == 0L) {
-					continue;
-				}
 				double rows = expected(member, row, mask);
 				if (Double.isNaN(rows)) {
 					return null;
@@ -210,11 +208,14 @@ final class LmdbNativeLeapfrogQuote {
 					paid = Math.max(paid, multiply(entries, firstCandidates));
 				}
 				paid = levelEntries == 0D ? 0D : paid;
-				LmdbNativeCostVector access = frontier(member, row, mask, bySubject, rows, frontier, rowBounds,
-						frontierHigh);
+				FrontierWork access = frontier(member, row, mask, bySubject, rows, frontier, rowBounds,
+						frontierHigh, !constant && p != memberOrder[0]);
 				// Cache capacity and parallel duplicate computes can rebuild this member at every entry.
 				// Neither a sampled cache hit nor a deepest-key estimate is a physical repetition ceiling.
-				work.add(repeated(access, paid, levelEntriesHigh), paid);
+				work.add(repeated(access.preparation(), paid, levelEntriesHigh), paid);
+				// A memoized RunFrontier owns no copied values. Its cursor resets and traverses the run again
+				// on every level entry, even when the bound-key lookup itself is reused.
+				work.add(repeated(access.traversal(), levelEntries, levelEntriesHigh), levelEntries);
 				if (!existential[p] && (member.producedMask() & ~(mask | bit)) == 0L
 						&& hiddenMultiplicity(member) && frontier > 0D) {
 					multiplicity = multiply(multiplicity, Math.max(1D, rows / frontier));
@@ -344,32 +345,74 @@ final class LmdbNativeLeapfrogQuote {
 		return work.build();
 	}
 
-	private static LmdbNativeCostVector frontier(PatternPlan pattern, RowState row, long mask, Boolean bySubject,
-			double rows, double distinct, RowBounds rowBounds, double distinctHigh) {
+	private record FrontierWork(LmdbNativeCostVector preparation, LmdbNativeCostVector traversal) {
+		static FrontierWork materialized(LmdbNativeCostVector work) {
+			return new FrontierWork(work, LmdbNativeCostVector.zero());
+		}
+	}
+
+	/** Same stable compile-time ordering as Level.memberOrder; the first member must supply a value array. */
+	private static int[] memberOrder(PatternPlan[] patterns, long bit) {
+		int[] members = new int[patterns.length];
+		int count = 0;
+		for (int p = 0; p < patterns.length; p++) {
+			if ((patterns[p].producedMask() & bit) != 0L) {
+				int at = count++;
+				while (at > 0 && patterns[members[at - 1]].staticEstimate > patterns[p].staticEstimate) {
+					members[at] = members[at - 1];
+					at--;
+				}
+				members[at] = p;
+			}
+		}
+		return java.util.Arrays.copyOf(members, count);
+	}
+
+	private static FrontierWork frontier(PatternPlan pattern, RowState row, long mask, Boolean bySubject,
+			double rows, double distinct, RowBounds rowBounds, double distinctHigh, boolean allowView) {
 		LmdbNativeCostVector scan = scanFrontier(pattern, row, mask, rows, true);
 		if (!LmdbNativeLeapfrogJoin.directFrontiersEnabled() || bySubject == null || pattern.hasRepeatedSlot()
 				|| pattern.range != null || pattern.statementOrder != null || pattern.contexts.isFixed()
 				|| pattern.namedContextScope || pattern.c.isConstant()
 				|| pattern.c.hasSlot() && (mask & (1L << pattern.c.slot)) != 0L) {
-			return scan;
+			return FrontierWork.materialized(scan);
 		}
 		Term opposite = bySubject ? pattern.o : pattern.s;
 		boolean keyed = opposite.isConstant() || opposite.hasSlot() && (mask & (1L << opposite.slot)) != 0L;
 		if (!keyed && !opposite.hasSlot()) {
-			return scan;
+			return FrontierWork.materialized(scan);
 		}
 		Domain accessDomain = domain(pattern, row.source, keyed ? !bySubject : bySubject);
 		if (!accessDomain.exact() || !keyed && accessDomain.expected() > Integer.MAX_VALUE - 8D) {
-			return scan;
+			return FrontierWork.materialized(scan);
 		}
 		LmdbNativeCostVector direct = occurrences(Feature.SCANNED_ROW, keyed ? rows : distinct,
 				keyed ? rowBounds.high() : distinctHigh)
-						.plus(occurrences(Feature.BATCH_ROW, distinct, distinctHigh));
+						// Keyed runs copy every raw neighbor before deduplicating it, including hidden-context
+						// duplicates.
+						.plus(occurrences(Feature.BATCH_ROW, keyed ? rows : distinct,
+								keyed ? rowBounds.high() : distinctHigh));
 		if (keyed) {
 			direct = direct.plus(LmdbNativeCostVector.point(Feature.INDEX_SEEK, 1D));
 		}
 		// Revision-valid directory metadata does not promise that the particular run view will bind.
-		return alternativeBounds(direct, scan);
+		LmdbNativeCostVector materialized = alternativeBounds(direct, scan);
+		if (!keyed || !allowView || !LmdbNativeLeapfrogJoin.streamingFrontiersEnabled()) {
+			return FrontierWork.materialized(materialized);
+		}
+		LmdbNativeCostVector binding = LmdbNativeCostVector.bounds(Feature.INDEX_SEEK,
+				materialized.low(Feature.INDEX_SEEK), direct.expected(Feature.INDEX_SEEK),
+				materialized.high(Feature.INDEX_SEEK));
+		var traversal = LmdbNativeCostVector.builder();
+		for (Feature feature : Feature.values()) {
+			if (feature != Feature.INDEX_SEEK) {
+				// A view traverses raw neighbors but allocates no member value/count array. A declined view still
+				// permits the materialized adjacency or residual scan/sort route, so all of their highs remain.
+				traversal.add(feature, 0D, feature == Feature.SCANNED_ROW ? rows : 0D,
+						materialized.high(feature));
+			}
+		}
+		return new FrontierWork(binding, traversal.build());
 	}
 
 	private static LmdbNativeCostVector scanFrontier(PatternPlan pattern, RowState row, long mask, double rows,
