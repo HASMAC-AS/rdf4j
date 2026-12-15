@@ -317,7 +317,8 @@ final class LmdbNativeLeapfrogJoin {
 							return false;
 						}
 						addChild(new PatternPlan(exists.s, exists.p, exists.o, exists.c, exists.contexts,
-								exists.namedContextScope, Double.POSITIVE_INFINITY), true);
+								exists.namedContextScope, null, "", null, Double.POSITIVE_INFINITY,
+								exists.accessProfile), true);
 						consumedFilters.add(filterPlan.filter);
 						existentialCount++;
 						return true;

@@ -607,6 +607,8 @@ final class StatementPatternExistsFilter implements NativeBooleanFilter {
 	final Term c;
 	final ContextConstraint contexts;
 	final boolean namedContextScope;
+	/** Snapshot metadata for a recognized WCOJ witness; it owns no source or cursor. */
+	final NativeLmdbQuerySource.IndexAccessProfile accessProfile;
 	/**
 	 * Slots whose current values determine the outcome; the terms are explicit so this is exact. Correlated probes
 	 * repeat the same slot values constantly (per outer row of a join), so the LMDB lookups are memoized on those
@@ -616,12 +618,18 @@ final class StatementPatternExistsFilter implements NativeBooleanFilter {
 
 	StatementPatternExistsFilter(NativeLmdbQuerySource source, Term s, Term p, Term o, Term c,
 			ContextConstraint contexts, boolean namedContextScope) {
+		this(s, p, o, c, contexts, namedContextScope, source == null ? null : source.indexAccessProfile());
+	}
+
+	private StatementPatternExistsFilter(Term s, Term p, Term o, Term c, ContextConstraint contexts,
+			boolean namedContextScope, NativeLmdbQuerySource.IndexAccessProfile accessProfile) {
 		this.s = s;
 		this.p = p;
 		this.o = o;
 		this.c = c;
 		this.contexts = contexts;
 		this.namedContextScope = namedContextScope;
+		this.accessProfile = accessProfile;
 		int[] varying = new int[4];
 		int n = 0;
 		for (Term term : new Term[] { s, p, o, c }) {
@@ -648,9 +656,9 @@ final class StatementPatternExistsFilter implements NativeBooleanFilter {
 
 	@Override
 	public NativeBooleanFilter forkForParallelWorker() {
-		// The recipe holds terms/context constraints only; mutable probes are keyed by this new identity in the
-		// worker's evaluation context and resolve exclusively through the accepting row's sibling source.
-		return new StatementPatternExistsFilter(null, s, p, o, c, contexts, namedContextScope);
+		// Only immutable terms and snapshot metadata are shared. Mutable probes are keyed by this new identity
+		// in the worker's evaluation context and resolve exclusively through the accepting row's sibling source.
+		return new StatementPatternExistsFilter(s, p, o, c, contexts, namedContextScope, accessProfile);
 	}
 
 	@Override
