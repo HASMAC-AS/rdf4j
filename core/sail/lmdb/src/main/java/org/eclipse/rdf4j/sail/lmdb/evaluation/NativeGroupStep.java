@@ -3107,6 +3107,10 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 
 	List<BindingSet> evaluateFactorizedInternal(RowState row, MultiJoinPlan plan,
 			MultiJoinPlan.OrderedPlan derived, FactorizedTail tail, AggContext context) {
+		List<BindingSet> denseCount = tryDenseFactorizedCount(row, plan, tail);
+		if (denseCount != null) {
+			return denseCount;
+		}
 		int prefixLength = derived.order.length - tail.branchCount();
 		if (tail.groupsByTail()) {
 			NativeGroupTable table = NativeGroupTable.tailGrouped(aggregates, context, hashDistinctChannels);
@@ -3129,6 +3133,46 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			throw new QueryEvaluationException(e);
 		}
 		return table.results(this, tail.metrics);
+	}
+
+	/**
+	 * An optional representation inside the already-selected factorized strategy. Every aggregate must consume the
+	 * same complete solution multiplicity; groups, DISTINCT, and value-dependent aggregates retain their existing
+	 * producer. The enclosing evaluation still owns the selected tail and its strategy/probe lifecycle.
+	 */
+	private List<BindingSet> tryDenseFactorizedCount(RowState row, MultiJoinPlan plan, FactorizedTail tail) {
+		if (groupSlots.length != 0 || aggregates.length == 0) {
+			return null;
+		}
+		for (AggregateSpec aggregate : aggregates) {
+			if (aggregate.distinct || !aggregate.isWildcardCount()) {
+				return null;
+			}
+		}
+		try {
+			FactorizedRowCursor count = LmdbNativeDenseStar.tryOpen(plan, row);
+			if (count == null) {
+				return null;
+			}
+			Throwable operationFailure = null;
+			try {
+				long total = 0L;
+				while (count.next()) {
+					total = FactorizedTail.addCounts(total, count.multiplicity());
+				}
+				// A global COUNT always emits its one group, including an empty intersection and all aliases.
+				List<BindingSet> result = List.of(kernelGroupRow(UNKNOWN, total));
+				tail.prefixStrategy = "denseCoordinates";
+				return result;
+			} catch (IOException | RuntimeException | Error failure) {
+				operationFailure = failure;
+				throw failure;
+			} finally {
+				KernelRuntime.closeCursor(count, operationFailure);
+			}
+		} catch (IOException failure) {
+			throw new QueryEvaluationException(failure);
+		}
 	}
 
 	private RowCursor openFactorizedPrefix(RowState row, MultiJoinPlan plan,
@@ -3264,9 +3308,9 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 	}
 
 	/**
-	 * Emission helper for the fused Janino aggregate kernel: one group-key id plus one COUNT value bound under every
-	 * aggregate name (the kernel only engages when all specs are the same COUNT(DISTINCT), e.g. the projected copy plus
-	 * HAVING's anonymous copy).
+	 * Emission helper for specialized counts: one optional group-key id plus the same COUNT value bound under every
+	 * aggregate name. The fused Janino kernel proves equivalent COUNT(DISTINCT) specs; the scalar factorized producer
+	 * proves equivalent COUNT(*) specs, including a projected copy and HAVING's anonymous copy.
 	 */
 	BindingSet kernelGroupRow(long groupId, long count) {
 		cancellation.check();

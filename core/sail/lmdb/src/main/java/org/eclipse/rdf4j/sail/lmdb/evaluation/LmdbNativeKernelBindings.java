@@ -23,6 +23,7 @@ import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelDensePathState;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelPlan;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -1138,12 +1139,53 @@ final class LmdbNativeKernelBindings {
 				variablePredicateViews.nodePredicates(), variablePredicateViews.dynamics(),
 				variablePredicateViews.wildcards())
 						.withMemoryLedgerSupplier(() -> row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()))
+						.withDensePathFactory(densePathFactory(row))
 						.withCancellation(peerCancellation == null
 								? LmdbNativeProbeDeadline.currentKernelCancellation(
 										row.cancellation,
 										workerCancellation)
 								: LmdbNativeProbeDeadline.currentAggregateKernelCancellation(
 										row.cancellation, peerCancellation));
+	}
+
+	private record DensePathKey(SyntheticValueSource source, NativeTermAuthority authority, Thread worker,
+			LmdbNativeProbeDeadline attempt, long predicate, boolean bySubject) {
+	}
+
+	private java.util.function.IntFunction<KernelDensePathState> densePathFactory(RowState row) {
+		if (!Boolean.getBoolean("rdf4j.lmdb.nativeDenseIds.enabled") || adjacencies.length == 0)
+			return null;
+		return adjacency -> densePath(row, adjacencies[adjacency]);
+	}
+
+	private KernelDensePathState densePath(RowState row, AdjacencyRequest request) {
+		SyntheticValueSource source = row.evaluationScope();
+		NativeExecutionContext execution = source == null ? null : source.executionContext();
+		if (execution == null)
+			return null;
+		NativeLmdbQuerySource statementSource = source;
+		while (statementSource instanceof SyntheticValueSource synthetic)
+			statementSource = synthetic.delegate;
+		Runnable validateSnapshot = statementSource.stableGraphRestrictionValidator();
+		if (validateSnapshot == null)
+			return null;
+		validateSnapshot.run();
+		boolean telemetry = LmdbNativeExplain.runtimeTelemetryEnabled(row.telemetryTarget);
+		if (telemetry) {
+			for (String metric : new String[] { "nativeDensePathBuildsActual", "nativeDensePathTraversalsActual",
+					"nativeDensePathRetainedBytesActual", "nativeDensePathDeclinesActual" })
+				LmdbNativeExplain.initializeRuntimeMetric(row.telemetryTarget, metric);
+		}
+		KernelDensePathState.Metrics metrics = telemetry
+				? (metric, value) -> LmdbNativeExplain.addRuntimeMetric(row.telemetryTarget, metric, value) : null;
+		LmdbNativeProbeDeadline attempt = LmdbNativeProbeDeadline.currentOrNull();
+		DensePathKey key = new DensePathKey(source, row.termAuthority(), Thread.currentThread(), attempt,
+				request.predicate, request.bySubject);
+		KernelDensePathState state = execution.nativeState(key,
+				() -> KernelDensePathState.create(execution.memoryLedger(), metrics, validateSnapshot));
+		if (state != null && attempt != null)
+			attempt.retainAttemptState(key, () -> execution.discardNativeState(key, state));
+		return state;
 	}
 
 	/** Rebinds one disjoint root producer in this morsel's private context. */

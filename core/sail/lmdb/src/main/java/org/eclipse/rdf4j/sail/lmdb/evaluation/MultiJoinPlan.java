@@ -74,11 +74,18 @@ final class MultiJoinPlan implements SlotPlan {
 	@Override
 	public NativeFactorProjections openProjections(RowState row, int[][] slots, boolean[] exactWeights)
 			throws IOException {
-		return LmdbNativePackedFtree.openProjections(this, row, slots, exactWeights);
+		NativeFactorProjections dense = LmdbNativeDenseStar.tryOpenProjections(this, row, slots, exactWeights);
+		return dense != null ? dense : LmdbNativePackedFtree.openProjections(this, row, slots, exactWeights);
 	}
 
 	@Override
 	public FactorizedRowCursor openProjected(RowState row, int[] outputSlots) throws IOException {
+		if (outputSlots.length == 0) {
+			FactorizedRowCursor dense = LmdbNativeDenseStar.tryOpen(this, row);
+			if (dense != null) {
+				return dense;
+			}
+		}
 		// Preserve the exact summary-only shortcut before the more general factor-row bridge.
 		FactorizedRowCursor result = LmdbNativePackedFtree.openProjected(this, row, outputSlots);
 		return result != null ? result : LmdbNativeFactorRows.openProjected(this, row, outputSlots);

@@ -78,6 +78,29 @@ public final class KernelContext {
 	 */
 	public KernelCancellation cancellation;
 
+	/** One hot lookup slot; the evaluation owner retains states for other path sites. */
+	private KernelDensePathState densePath;
+	private int densePathAdjacency = -1;
+	private java.util.function.IntFunction<KernelDensePathState> densePathFactory;
+
+	/** Installs an optional factory without opening path state for unrelated adjacency operators. */
+	public KernelContext withDensePathFactory(java.util.function.IntFunction<KernelDensePathState> factory) {
+		densePathFactory = factory;
+		densePath = null;
+		densePathAdjacency = -1;
+		return this;
+	}
+
+	public KernelDensePathState densePathState(int adjacency) {
+		if (densePathFactory == null)
+			return null;
+		if (densePathAdjacency != adjacency) {
+			densePath = densePathFactory.apply(adjacency);
+			densePathAdjacency = adjacency;
+		}
+		return densePath;
+	}
+
 	/** Preflight reservation for the single private serial hash build, including any subsequent growth. */
 	public KernelRuntime.HashBuildMemory hashBuildMemory;
 

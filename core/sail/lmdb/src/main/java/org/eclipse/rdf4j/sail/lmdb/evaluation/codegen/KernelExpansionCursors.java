@@ -185,24 +185,31 @@ public final class KernelExpansionCursors {
 		private boolean initial;
 		private boolean positiveStartPending;
 		private boolean incomplete;
+		private KernelDensePathState denseState;
+		private KernelDensePathState.Cursor denseCursor;
+		private boolean initialized;
+		private long completedWork;
 
 		public Path(NativeAdjacency adjacency, long start, int minHops, long[] contexts,
 				KernelCancellation cancellation) {
+			this(adjacency, start, minHops, contexts, cancellation, null);
+		}
+
+		/** The optional state is owned by the query, while this cursor owns only its exclusive workspace lease. */
+		public Path(NativeAdjacency adjacency, long start, int minHops, long[] contexts,
+				KernelCancellation cancellation, KernelDensePathState denseState) {
 			super(cancellation);
 			if (minHops != 0 && minHops != 1)
 				throw new IllegalArgumentException("only p* / p+ is supported");
 			this.start = start;
 			this.adjacency = Objects.requireNonNull(adjacency);
+			this.denseState = denseState;
 			Objects.requireNonNull(contexts);
 			if (start == -1L) {
 				done = true;
 				return;
 			}
 			this.contexts = contexts.clone();
-			stack = new long[16];
-			discovered = new KernelRuntime.LongHashSet(16, null, null, KernelRuntime.cancellationPoll(cancellation));
-			stack[top++] = start;
-			discovered.add(start);
 			// The start is always queued. Only p+ waits to return it until an eligible edge leads back to it.
 			positiveStartPending = minHops == 1;
 			if (minHops == 0) {
@@ -213,11 +220,16 @@ public final class KernelExpansionCursors {
 
 		@Override
 		public boolean next() {
-			boolean found = advance();
-			if (!found && incomplete) {
-				throw new IllegalStateException("Incomplete adjacency coverage in native path");
+			try {
+				boolean found = advance();
+				if (!found && incomplete) {
+					throw new IllegalStateException("Incomplete adjacency coverage in native path");
+				}
+				return found;
+			} catch (RuntimeException | Error failure) {
+				KernelRuntime.closeCursor(this, failure);
+				throw failure;
 			}
-			return found;
 		}
 
 		private boolean advance() {
@@ -228,9 +240,31 @@ public final class KernelExpansionCursors {
 				initial = false;
 				return true;
 			}
+			if (!initialized) {
+				initialized = true;
+				if (denseState != null)
+					denseCursor = denseState.open(adjacency, start, positiveStartPending, contexts, cancellation);
+				if (denseCursor == null) {
+					stack = new long[16];
+					discovered = new KernelRuntime.LongHashSet(16, null, null,
+							KernelRuntime.cancellationPoll(cancellation));
+					stack[top++] = start;
+					discovered.add(start);
+				}
+			}
+			if (denseCursor != null) {
+				if (denseCursor.next()) {
+					value = denseCursor.value();
+					return true;
+				}
+				close();
+				return false;
+			}
 			while (true) {
 				while (position < end) {
 					poll();
+					if (denseState != null)
+						completedWork++;
 					long at = position;
 					if (contexts.length != 0) {
 						if (at < spanStart || at >= contextSpan.end()) {
@@ -267,10 +301,15 @@ public final class KernelExpansionCursors {
 					}
 				}
 				if (top == 0) {
+					KernelRuntime.checkCancelled(cancellation);
+					if (!incomplete && denseState != null)
+						denseState.completed(contexts, completedWork);
 					close();
 					return false;
 				}
 				poll();
+				if (denseState != null)
+					completedWork++;
 				long node = stack[--top];
 				handle = adjacency.find(node);
 				incomplete |= handle == NativeAdjacency.NOT_COVERED;
@@ -293,6 +332,11 @@ public final class KernelExpansionCursors {
 		public void close() {
 			super.close();
 			adjacency = null;
+			denseState = null;
+			if (denseCursor != null) {
+				denseCursor.close();
+				denseCursor = null;
+			}
 			if (discovered != null) {
 				discovered.close();
 				discovered = null;

@@ -6598,7 +6598,7 @@ final class LmdbNativeKernelEmitter {
 				int site = emitPathContexts(contextAssignments, "            ", path, false);
 				beforeOpen = contextAssignments.toString();
 				arguments = "a" + path.adjacency + ", " + path.source.token() + ", " + path.minHops + ", pathContexts"
-						+ site + ", cancel";
+						+ site + ", cancel, context.densePathState(" + path.adjacency + ")";
 			} else if (node instanceof Intersect intersection) {
 				type = "Intersection";
 				column = intersection.valueCol;
@@ -10823,7 +10823,9 @@ final class LmdbNativeKernelEmitter {
 						.append(path.minHops)
 						.append(", ")
 						.append(pathContexts)
-						.append(", cancel);\n");
+						.append(", cancel, context.densePathState(")
+					.append(path.adjacency)
+					.append("));\n");
 				emitWeightedContinuation(body, indent, "endpoints", nextTemplate);
 				return;
 			}
@@ -10838,7 +10840,9 @@ final class LmdbNativeKernelEmitter {
 					.append(path.minHops)
 					.append(", ")
 					.append(pathContexts)
-					.append(", cancel);\n");
+					.append(", cancel, context.densePathState(")
+					.append(path.adjacency)
+					.append("));\n");
 			beginCursorScope(body, indent + "    ");
 			body.append(indent)
 					.append("    while (xc.next()) {\n")

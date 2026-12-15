@@ -1646,7 +1646,8 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			return expansionStage(node, () -> {
 				readPathContexts(path, contextScratch);
 				return new KernelExpansionCursors.Path(
-						context.adjacencies[path.adjacency], read(path.source), path.minHops, contextScratch, cancel);
+						context.adjacencies[path.adjacency], read(path.source), path.minHops, contextScratch, cancel,
+						context.densePathState(path.adjacency));
 			}, path.dstCol);
 		}
 		if (node instanceof Intersect intersect) {
@@ -5378,10 +5379,11 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel, KernelFactorPre
 			long start = read(path.source);
 			var view = context.adjacencies[path.adjacency];
 			if (countMemo != null) {
-				return runWeighted(countMemo.completeCount(view, start, path.minHops, contextScratch, cancel), next);
+				return runWeighted(countMemo.completeCount(view, start, path.minHops, contextScratch, cancel,
+						context.densePathState(path.adjacency)), next);
 			}
 			try (var cursor = new KernelExpansionCursors.Path(
-					view, start, path.minHops, contextScratch, cancel)) {
+					view, start, path.minHops, contextScratch, cancel, context.densePathState(path.adjacency))) {
 				while (cursor.next()) {
 					v[path.dstCol] = cursor.value();
 					if (next.run())

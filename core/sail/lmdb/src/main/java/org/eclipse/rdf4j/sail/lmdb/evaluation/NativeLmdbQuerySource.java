@@ -1516,6 +1516,17 @@ public interface NativeLmdbQuerySource {
 		/** This view cannot answer for the key; the caller must use the store path. */
 		long NOT_COVERED = -2L;
 
+		/**
+		 * Borrows the complete snapshot relation whose lookup semantics this view exposes, or {@code null} when
+		 * completeness is not proven. Its key enumeration includes every reachable row, even when this view's
+		 * producer is restricted to a key/page window. The caller must neither retain nor close this borrowed view.
+		 * Returning a view does not promise exact size metadata; optional conversions must check that separately.
+		 */
+		@InternalUseOnly
+		default NativeAdjacency completeRelationForExecution() {
+			return null;
+		}
+
 		static KeyRunCursor boundedKeyRunCursor(KeyRunCursor delegate, long fromOrdinal, long toOrdinal) {
 			return new KeyRunCursor() {
 				@Override

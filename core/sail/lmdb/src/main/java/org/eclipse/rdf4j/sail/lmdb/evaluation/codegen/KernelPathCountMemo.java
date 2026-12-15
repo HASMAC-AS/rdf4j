@@ -39,7 +39,12 @@ public final class KernelPathCountMemo {
 	/** A partial traversal cannot supply a COUNT, even for an OPTIONAL or negated witness. */
 	public long completeCount(NativeAdjacency adjacency, long start, int minHops, long[] contexts,
 			KernelCancellation cancellation) {
-		long count = count(adjacency, start, minHops, contexts, cancellation);
+		return completeCount(adjacency, start, minHops, contexts, cancellation, null);
+	}
+
+	public long completeCount(NativeAdjacency adjacency, long start, int minHops, long[] contexts,
+			KernelCancellation cancellation, KernelDensePathState denseState) {
+		long count = count(adjacency, start, minHops, contexts, cancellation, denseState);
 		if (count < 0L) {
 			throw new IllegalStateException("Incomplete adjacency coverage in native path");
 		}
@@ -48,6 +53,11 @@ public final class KernelPathCountMemo {
 
 	long count(NativeAdjacency adjacency, long start, int minHops, long[] contexts,
 			KernelCancellation cancellation) {
+		return count(adjacency, start, minHops, contexts, cancellation, null);
+	}
+
+	private long count(NativeAdjacency adjacency, long start, int minHops, long[] contexts,
+			KernelCancellation cancellation, KernelDensePathState denseState) {
 		KernelRuntime.checkCancelled(cancellation);
 		if (start == -1L) {
 			return 0L;
@@ -60,7 +70,7 @@ public final class KernelPathCountMemo {
 			return entries[found + COUNT];
 		}
 		long total;
-		try (var path = new KernelExpansionCursors.Path(adjacency, start, minHops, contexts, cancellation)) {
+		try (var path = new KernelExpansionCursors.Path(adjacency, start, minHops, contexts, cancellation, denseState)) {
 			total = path.countRemaining();
 			if (total < 0L) {
 				return -1L;

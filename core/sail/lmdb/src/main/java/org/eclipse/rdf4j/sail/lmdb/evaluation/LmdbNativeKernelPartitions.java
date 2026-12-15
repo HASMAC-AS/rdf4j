@@ -1062,6 +1062,11 @@ final class LmdbNativeKernelPartitions {
 		}
 
 		@Override
+		public NativeLmdbQuerySource.NativeAdjacency completeRelationForExecution() {
+			return delegate.completeRelationForExecution();
+		}
+
+		@Override
 		public boolean supportsKeyEnumeration() {
 			return delegate.supportsKeyEnumeration();
 		}
@@ -1192,6 +1197,11 @@ final class LmdbNativeKernelPartitions {
 		@Override
 		public long lowerBound(long runHandle, long fromOffset, long neighbor, long context) {
 			return delegate.lowerBound(runHandle, fromOffset, neighbor, context);
+		}
+
+		@Override
+		public NativeLmdbQuerySource.NativeAdjacency completeRelationForExecution() {
+			return delegate.completeRelationForExecution();
 		}
 
 		@Override

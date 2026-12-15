@@ -729,6 +729,12 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 	}
 
 	@Override
+	public NativeLmdbQuerySource.NativeAdjacency completeRelationForExecution() {
+		ensureOpen();
+		return this;
+	}
+
+	@Override
 	public NativeLmdbQuerySource.NativeAdjacency.AdjacencyPageCursor openPageCursor(long fromPage, long toPage) {
 		ensureOpen();
 		if (!baseOnly || baseKeys == null) {
