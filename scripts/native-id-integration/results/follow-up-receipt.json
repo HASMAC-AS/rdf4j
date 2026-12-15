@@ -1,0 +1,326 @@
+{
+  "jdk": "Amazon Corretto 25.0.5.1+2-LTS",
+  "maven": "3.9.12",
+  "runtime_flags": [
+    "-ea",
+    "-Xms768m",
+    "-Xmx768m",
+    "-XX:ActiveProcessorCount=4",
+    "--enable-native-access=ALL-UNNAMED"
+  ],
+  "jvm_log_threshold": "WARN",
+  "platform": "Linux x86_64",
+  "strategy": "automatic, serial; adjacency PREFER; Janino synchronous; dense IDs enabled",
+  "fixture_load_in_timing": false,
+  "ordering": "reference/candidate/candidate/reference, one JVM at a time",
+  "lifecycle": "prepare_each",
+  "warmup_ms": 3000,
+  "windows_per_fork": 5,
+  "window_min_ms": 500,
+  "versions": {
+    "import": {
+      "source_commit": "7cbcff2b595c0b1cebe5a7b328a53758a463c853",
+      "lmdb_jar_sha256": "16365695f12f6081f330640093ed11477c40c1602d889401aaf015327699f869"
+    },
+    "pre-mask": {
+      "source_commit": "b3955341cbad5a89e9d1af88bde7b2de7649bc7c",
+      "lmdb_jar_sha256": "12de3a812e5e4bf36f4f3ae02a7b23bec2a5c67d968d64f2b093a2e1a43c2bc2"
+    },
+    "HEAD": {
+      "source_commit": "00a96b3d6c54e8aeab3aa6727697094db9219542",
+      "lmdb_jar_sha256": "54cdf52fa0a680d3a442b74bcaf3ed01e0a5285b079d31dffd1936fba7176c34"
+    }
+  },
+  "candidate_maven_gate": {
+    "tests": 270,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0
+  },
+  "cases": {
+    "star-full-16": {
+      "query": "PREFIX ex: <urn:native-id-bench:>\nSELECT (COUNT(*) AS ?count) FROM <urn:native-id-bench:graph> WHERE { ?root ex:p0 ?v0 . ?root ex:p1 ?v1 . ?root ex:p2 ?v2 . ?root ex:p3 ?v3 . ?root ex:p4 ?v4 . ?root ex:p5 ?v5 . ?root ex:p6 ?v6 . ?root ex:p7 ?v7 . ?root ex:p8 ?v8 . ?root ex:p9 ?v9 . ?root ex:p10 ?v10 . ?root ex:p11 ?v11 . ?root ex:p12 ?v12 . ?root ex:p13 ?v13 . ?root ex:p14 ?v14 . ?root ex:p15 ?v15 . }",
+      "expected_aggregate": 268435456,
+      "forks": [
+        {
+          "fork": 1,
+          "variant": "import",
+          "first": {
+            "evaluate_ns": 575461903,
+            "complete_ns": 632270673,
+            "checksum": "16990615253262255807",
+            "allocated_bytes": 85718896,
+            "prepare_ns": 56808770,
+            "rows": 1
+          },
+          "untimed_dense_metrics": {
+            "nativeDenseStarBuildBytesActual": 1588736,
+            "nativeDenseStarCountsActual": 1,
+            "nativeDenseStarRootRowsActual": 65536,
+            "nativeDenseStarCoordinatesActual": 4096
+          },
+          "loaded_class_sha256": {
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDenseStar": "8449c7bd21b6a78d8ceed59e424b6d557a6210e478c267eae1cbc019819a34c0",
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelDensePathState$Cursor": "d5d69a0e6a264c057b2b14d8a40a5bbd89362c2aad5f9faff5723fdb0850b89a",
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelExpansionCursors$Path": "0effca325a9a3874be8cf3d6bad69e7c782987686a26e2b696383fd5d014229d"
+          }
+        },
+        {
+          "fork": 2,
+          "variant": "HEAD",
+          "first": {
+            "checksum": "16990615253262255807",
+            "allocated_bytes": 85197800,
+            "prepare_ns": 49719524,
+            "rows": 1,
+            "evaluate_ns": 562359738,
+            "complete_ns": 612079262
+          },
+          "untimed_dense_metrics": {
+            "nativeDenseStarBuildBytesActual": 1064064,
+            "nativeDenseStarCountsActual": 1,
+            "nativeDenseStarRootRowsActual": 65536,
+            "nativeDenseStarCoordinatesActual": 4096
+          },
+          "loaded_class_sha256": {
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDenseStar": "1f9cc750d48b4653512c4a7ca11c46cc39c657be802747f224f752493f2433c1",
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelDensePathState$Cursor": "c4bc8d8f141c8c1628226066ce47d8488a775186f2708e7785597cbae459dfeb",
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelExpansionCursors$Path": "debe971f7b8b67dbb6e7c195c3bf198f74daed62d9bee1a5100c325ddb14d269"
+          }
+        },
+        {
+          "fork": 3,
+          "variant": "HEAD",
+          "first": {
+            "complete_ns": 593752694,
+            "checksum": "16990615253262255807",
+            "allocated_bytes": 85433216,
+            "prepare_ns": 53838916,
+            "rows": 1,
+            "evaluate_ns": 539913778
+          },
+          "untimed_dense_metrics": {
+            "nativeDenseStarBuildBytesActual": 1064064,
+            "nativeDenseStarCountsActual": 1,
+            "nativeDenseStarRootRowsActual": 65536,
+            "nativeDenseStarCoordinatesActual": 4096
+          },
+          "loaded_class_sha256": {
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDenseStar": "1f9cc750d48b4653512c4a7ca11c46cc39c657be802747f224f752493f2433c1",
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelDensePathState$Cursor": "c4bc8d8f141c8c1628226066ce47d8488a775186f2708e7785597cbae459dfeb",
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelExpansionCursors$Path": "debe971f7b8b67dbb6e7c195c3bf198f74daed62d9bee1a5100c325ddb14d269"
+          }
+        },
+        {
+          "fork": 4,
+          "variant": "import",
+          "first": {
+            "evaluate_ns": 520969666,
+            "rows": 1,
+            "prepare_ns": 56850383,
+            "allocated_bytes": 84712400,
+            "checksum": "16990615253262255807",
+            "complete_ns": 577820049
+          },
+          "untimed_dense_metrics": {
+            "nativeDenseStarBuildBytesActual": 1588736,
+            "nativeDenseStarCountsActual": 1,
+            "nativeDenseStarRootRowsActual": 65536,
+            "nativeDenseStarCoordinatesActual": 4096
+          },
+          "loaded_class_sha256": {
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDenseStar": "8449c7bd21b6a78d8ceed59e424b6d557a6210e478c267eae1cbc019819a34c0",
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelDensePathState$Cursor": "d5d69a0e6a264c057b2b14d8a40a5bbd89362c2aad5f9faff5723fdb0850b89a",
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelExpansionCursors$Path": "0effca325a9a3874be8cf3d6bad69e7c782987686a26e2b696383fd5d014229d"
+          }
+        }
+      ]
+    },
+    "star-mixed-4": {
+      "query": "PREFIX ex: <urn:native-id-bench:>\nSELECT (COUNT(*) AS ?count) FROM <urn:native-id-bench:graph> WHERE { ?root ex:p0 ?v0 . ?root ex:p1 ?v1 . ?root ex:p2 ?v2 . ?root ex:p3 ?v3 . }",
+      "expected_aggregate": 131072,
+      "forks": [
+        {
+          "fork": 1,
+          "variant": "pre-mask",
+          "first": {
+            "checksum": "3619642293480737450",
+            "complete_ns": 609093451,
+            "evaluate_ns": 559742062,
+            "rows": 1,
+            "prepare_ns": 49351389,
+            "allocated_bytes": 51717672
+          },
+          "untimed_dense_metrics": {},
+          "loaded_class_sha256": {
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDenseStar": "2888ef0b1975f5b21b13730817eb1420e0eb7e7d51e48826978928c68c2d53ba",
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelDensePathState$Cursor": "c4bc8d8f141c8c1628226066ce47d8488a775186f2708e7785597cbae459dfeb",
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelExpansionCursors$Path": "debe971f7b8b67dbb6e7c195c3bf198f74daed62d9bee1a5100c325ddb14d269"
+          }
+        },
+        {
+          "fork": 2,
+          "variant": "HEAD",
+          "first": {
+            "complete_ns": 565434187,
+            "checksum": "3619642293480737450",
+            "allocated_bytes": 46621728,
+            "prepare_ns": 51160555,
+            "rows": 1,
+            "evaluate_ns": 514273632
+          },
+          "untimed_dense_metrics": {
+            "nativeDenseStarBuildBytesActual": 1061760,
+            "nativeDenseStarCountsActual": 1,
+            "nativeDenseStarRootRowsActual": 32768,
+            "nativeDenseStarCoordinatesActual": 16384
+          },
+          "loaded_class_sha256": {
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDenseStar": "1f9cc750d48b4653512c4a7ca11c46cc39c657be802747f224f752493f2433c1",
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelDensePathState$Cursor": "c4bc8d8f141c8c1628226066ce47d8488a775186f2708e7785597cbae459dfeb",
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelExpansionCursors$Path": "debe971f7b8b67dbb6e7c195c3bf198f74daed62d9bee1a5100c325ddb14d269"
+          }
+        },
+        {
+          "fork": 3,
+          "variant": "HEAD",
+          "first": {
+            "evaluate_ns": 549494590,
+            "rows": 1,
+            "prepare_ns": 49918129,
+            "allocated_bytes": 46615072,
+            "checksum": "3619642293480737450",
+            "complete_ns": 599412719
+          },
+          "untimed_dense_metrics": {
+            "nativeDenseStarBuildBytesActual": 1061760,
+            "nativeDenseStarCountsActual": 1,
+            "nativeDenseStarRootRowsActual": 32768,
+            "nativeDenseStarCoordinatesActual": 16384
+          },
+          "loaded_class_sha256": {
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDenseStar": "1f9cc750d48b4653512c4a7ca11c46cc39c657be802747f224f752493f2433c1",
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelDensePathState$Cursor": "c4bc8d8f141c8c1628226066ce47d8488a775186f2708e7785597cbae459dfeb",
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelExpansionCursors$Path": "debe971f7b8b67dbb6e7c195c3bf198f74daed62d9bee1a5100c325ddb14d269"
+          }
+        },
+        {
+          "fork": 4,
+          "variant": "pre-mask",
+          "first": {
+            "checksum": "3619642293480737450",
+            "complete_ns": 791563865,
+            "evaluate_ns": 738956570,
+            "rows": 1,
+            "prepare_ns": 52607295,
+            "allocated_bytes": 51750072
+          },
+          "untimed_dense_metrics": {},
+          "loaded_class_sha256": {
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDenseStar": "2888ef0b1975f5b21b13730817eb1420e0eb7e7d51e48826978928c68c2d53ba",
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelDensePathState$Cursor": "c4bc8d8f141c8c1628226066ce47d8488a775186f2708e7785597cbae459dfeb",
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelExpansionCursors$Path": "debe971f7b8b67dbb6e7c195c3bf198f74daed62d9bee1a5100c325ddb14d269"
+          }
+        }
+      ]
+    },
+    "chain-distinct-count": {
+      "query": "PREFIX ex: <urn:native-id-bench:>\nSELECT (COUNT(*) AS ?count) FROM <urn:native-id-bench:graph> WHERE { VALUES ?start { ex:n0 ex:n1 ex:n2 ex:n3 ex:n4 ex:n5 ex:n6 ex:n7 ex:n8 ex:n9 ex:n10 ex:n11 ex:n12 ex:n13 ex:n14 ex:n15 ex:n16 ex:n17 ex:n18 ex:n19 ex:n20 ex:n21 ex:n22 ex:n23 ex:n24 ex:n25 ex:n26 ex:n27 ex:n28 ex:n29 ex:n30 ex:n31 } ?start ex:next+ ?end . }",
+      "expected_aggregate": 130544,
+      "forks": [
+        {
+          "fork": 1,
+          "variant": "import",
+          "first": {
+            "allocated_bytes": 58034392,
+            "checksum": "2694291567301665757",
+            "complete_ns": 789159574,
+            "evaluate_ns": 733289174,
+            "rows": 1,
+            "prepare_ns": 55870400
+          },
+          "untimed_dense_metrics": {
+            "nativeDensePathRetainedBytesActual": 181576,
+            "nativeDensePathBuildsActual": 1,
+            "nativeDensePathDeclinesActual": 0,
+            "nativeDensePathTraversalsActual": 27
+          },
+          "loaded_class_sha256": {
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDenseStar": "8449c7bd21b6a78d8ceed59e424b6d557a6210e478c267eae1cbc019819a34c0",
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelDensePathState$Cursor": "d5d69a0e6a264c057b2b14d8a40a5bbd89362c2aad5f9faff5723fdb0850b89a",
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelExpansionCursors$Path": "0effca325a9a3874be8cf3d6bad69e7c782987686a26e2b696383fd5d014229d"
+          }
+        },
+        {
+          "fork": 2,
+          "variant": "HEAD",
+          "first": {
+            "checksum": "2694291567301665757",
+            "allocated_bytes": 57999544,
+            "prepare_ns": 58380779,
+            "rows": 1,
+            "evaluate_ns": 762126647,
+            "complete_ns": 820507426
+          },
+          "untimed_dense_metrics": {
+            "nativeDensePathRetainedBytesActual": 181576,
+            "nativeDensePathBuildsActual": 1,
+            "nativeDensePathDeclinesActual": 0,
+            "nativeDensePathTraversalsActual": 27
+          },
+          "loaded_class_sha256": {
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDenseStar": "1f9cc750d48b4653512c4a7ca11c46cc39c657be802747f224f752493f2433c1",
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelDensePathState$Cursor": "c4bc8d8f141c8c1628226066ce47d8488a775186f2708e7785597cbae459dfeb",
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelExpansionCursors$Path": "debe971f7b8b67dbb6e7c195c3bf198f74daed62d9bee1a5100c325ddb14d269"
+          }
+        },
+        {
+          "fork": 3,
+          "variant": "HEAD",
+          "first": {
+            "prepare_ns": 56898207,
+            "rows": 1,
+            "evaluate_ns": 624835596,
+            "complete_ns": 681733803,
+            "checksum": "2694291567301665757",
+            "allocated_bytes": 58043456
+          },
+          "untimed_dense_metrics": {
+            "nativeDensePathRetainedBytesActual": 181576,
+            "nativeDensePathBuildsActual": 1,
+            "nativeDensePathDeclinesActual": 0,
+            "nativeDensePathTraversalsActual": 27
+          },
+          "loaded_class_sha256": {
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDenseStar": "1f9cc750d48b4653512c4a7ca11c46cc39c657be802747f224f752493f2433c1",
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelDensePathState$Cursor": "c4bc8d8f141c8c1628226066ce47d8488a775186f2708e7785597cbae459dfeb",
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelExpansionCursors$Path": "debe971f7b8b67dbb6e7c195c3bf198f74daed62d9bee1a5100c325ddb14d269"
+          }
+        },
+        {
+          "fork": 4,
+          "variant": "import",
+          "first": {
+            "allocated_bytes": 58135136,
+            "prepare_ns": 51186406,
+            "rows": 1,
+            "evaluate_ns": 612762880,
+            "complete_ns": 663949286,
+            "checksum": "2694291567301665757"
+          },
+          "untimed_dense_metrics": {
+            "nativeDensePathRetainedBytesActual": 181576,
+            "nativeDensePathBuildsActual": 1,
+            "nativeDensePathDeclinesActual": 0,
+            "nativeDensePathTraversalsActual": 27
+          },
+          "loaded_class_sha256": {
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeDenseStar": "8449c7bd21b6a78d8ceed59e424b6d557a6210e478c267eae1cbc019819a34c0",
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelDensePathState$Cursor": "d5d69a0e6a264c057b2b14d8a40a5bbd89362c2aad5f9faff5723fdb0850b89a",
+            "org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelExpansionCursors$Path": "0effca325a9a3874be8cf3d6bad69e7c782987686a26e2b696383fd5d014229d"
+          }
+        }
+      ]
+    }
+  }
+}

@@ -4,6 +4,9 @@ This directory tests the query execution prototype against upstream RDF4J main. 
 [report](results/report.md) and [measurements](results/measurements.csv) are for the imported
 prototype, not for later commits on this experiment branch. It does not change the durable LMDB value ID format. The benchmark executes complete SPARQL queries through `SailRepository`, including native dispatch, admission, query-local representation construction, execution, result conversion, consumption and close.
 
+The [follow-up results](results/follow-up.md) compare the newer branch checkpoints and include the Maven gate,
+the warm-sample data, and the hashes of the classes actually loaded during timing.
+
 ## What is measured
 
 The three comparison variants are:
