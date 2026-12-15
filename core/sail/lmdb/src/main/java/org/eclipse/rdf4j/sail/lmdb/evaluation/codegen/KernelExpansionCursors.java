@@ -240,18 +240,8 @@ public final class KernelExpansionCursors {
 				initial = false;
 				return true;
 			}
-			if (!initialized) {
-				initialized = true;
-				if (denseState != null)
-					denseCursor = denseState.open(adjacency, start, positiveStartPending, contexts, cancellation);
-				if (denseCursor == null) {
-					stack = new long[16];
-					discovered = new KernelRuntime.LongHashSet(16, null, null,
-							KernelRuntime.cancellationPoll(cancellation));
-					stack[top++] = start;
-					discovered.add(start);
-				}
-			}
+			if (!initialized)
+				initialize();
 			if (denseCursor != null) {
 				if (denseCursor.next()) {
 					value = denseCursor.value();
@@ -320,8 +310,38 @@ public final class KernelExpansionCursors {
 			}
 		}
 
+		private void initialize() {
+			initialized = true;
+			if (denseState != null)
+				denseCursor = denseState.open(adjacency, start, positiveStartPending, contexts, cancellation);
+			if (denseCursor == null) {
+				stack = new long[16];
+				discovered = new KernelRuntime.LongHashSet(16, null, null,
+						KernelRuntime.cancellationPoll(cancellation));
+				stack[top++] = start;
+				discovered.add(start);
+			}
+		}
+
 		long countRemaining() {
-			long count = 0L;
+			if (done)
+				return incomplete ? -1L : 0L;
+			KernelRuntime.checkCancelled(cancellation);
+			// A p* identity can precede promotion, including for a start outside the relation.
+			long count = initial ? 1L : 0L;
+			initial = false;
+			if (!initialized)
+				initialize();
+			if (denseCursor != null) {
+				try {
+					count += denseCursor.countRemaining();
+				} catch (RuntimeException | Error failure) {
+					KernelRuntime.closeCursor(this, failure);
+					throw failure;
+				}
+				close();
+				return count;
+			}
 			while (advance()) {
 				count = Math.incrementExact(count);
 			}

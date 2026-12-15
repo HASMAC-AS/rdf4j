@@ -135,6 +135,24 @@ class LmdbNativeDenseIdExecutionTest {
 	}
 
 	@Test
+	void pathCountRetainsEveryStartOccurrenceInBothAggregateKernels() {
+		setProperty(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, "true");
+		setProperty(LmdbNativeJaninoCodegen.SYNCHRONOUS_PROPERTY, "true");
+		String countQuery = PATH_QUERY.replace("SELECT ?start ?end", "SELECT (COUNT(*) AS ?count)");
+		for (String query : new String[] { countQuery, countQuery.replace("ex:next+", "ex:next*") }) {
+			Map<BindingSet, Long> expected = genericBag(query);
+			assertEquals(32L * PATH_EDGES - 465L + (query.contains("ex:next*") ? 32L : 0L), count(expected));
+			for (String strategy : new String[] { LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED,
+					LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE }) {
+				assertEquals(expected, bag(query, strategy));
+				GenericPlanNode plan = telemetry(query, strategy);
+				assertTrue(maximumMetric(plan, PATH_METRIC) > 0,
+						() -> "the aggregate must reach the dense path representation:\n" + plan);
+			}
+		}
+	}
+
+	@Test
 	void repeatedPathStartsUseSharedCoordinatesAndPreserveTheirBag() {
 		Map<BindingSet, Long> expected = genericBag(PATH_QUERY);
 		Map<BindingSet, Long> actual = bag(PATH_QUERY, LmdbNativeAttemptMetrics.PATH_IR_KERNEL_INTERPRETED);

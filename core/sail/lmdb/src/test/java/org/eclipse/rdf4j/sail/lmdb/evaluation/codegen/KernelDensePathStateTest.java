@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
@@ -211,6 +212,64 @@ class KernelDensePathStateTest {
 			assertEquals(1L, metrics.get("Traversals"), "Memo hits need no traversal or fresh workspace");
 			assertEquals(graph.nodes, memo.completeCount(graph, 2L, 1, ALL, null, state));
 			assertEquals(2L, metrics.get("Traversals"));
+		}
+		assertEquals(0L, memory.usedBytes());
+	}
+
+	@Test
+	void countDrainSkipsEndpointHandoffsButStillPollsAndNeverCachesAPartialCount() {
+		var memory = LmdbQueryMemoryManager.createForTesting(BUDGET, BUDGET);
+		Metrics metrics = new Metrics();
+		Ring graph = new Ring(4096);
+		AtomicInteger validations = new AtomicInteger();
+		try (var ledger = memory.openQuery();
+				var state = KernelDensePathState.create(ledger, metrics, validations::incrementAndGet);
+				var aggregate = KernelRuntime.AggregateMemory.forLedger(ledger)) {
+			prime(state, ALL);
+			KernelPathCountMemo memo = new KernelPathCountMemo(aggregate, 0);
+			assertEquals(graph.nodes, memo.completeCount(graph, 1L, 1, ALL, null, state));
+			assertTrue(validations.get() < 64, "A scalar count must not hand off or revalidate every endpoint");
+			validations.set(0);
+			KernelCancellation cancel = KernelCancellation.forOrdinaryExecution(() -> validations.get() >= 4,
+					null, null);
+			assertSame(KernelCancelledException.INSTANCE, assertThrows(KernelCancelledException.class,
+					() -> memo.completeCount(graph, 2L, 1, ALL, cancel, state)));
+			assertTrue(validations.get() < 10, "Cancellation must interrupt the drain, not wait for EOF");
+			assertEquals(graph.nodes, memo.completeCount(graph, 2L, 1, ALL, null, state));
+			assertEquals(3L, metrics.get("Traversals"), "A retry needs a clean workspace and no partial memo entry");
+		}
+		assertEquals(0L, memory.usedBytes());
+	}
+
+	@Test
+	void countDrainPreservesIdentityCyclesContextAndAlreadyEmittedRows() {
+		var memory = LmdbQueryMemoryManager.createForTesting(BUDGET, BUDGET);
+		Metrics metrics = new Metrics();
+		Fixture graph = new Fixture(new long[] { 10L, 20L, 40L },
+				new long[][] { { 20L, Long.MIN_VALUE, 20L }, { 10L }, { 40L, 50L } },
+				new long[][] { { 1L, 1L, 2L }, { 1L }, { 2L, 1L } });
+		try (var ledger = memory.openQuery(); var state = KernelDensePathState.create(ledger, metrics, () -> {
+		})) {
+			for (long[] contexts : new long[][] { ALL, { 1L }, { 2L } }) {
+				prime(state, contexts);
+				for (long start : new long[] { 10L, 20L, 40L, 50L, Long.MIN_VALUE, 99L, -1L }) {
+					for (int minHops = 0; minHops <= 1; minHops++) {
+						long[] expected = values(graph, start, minHops, contexts, null);
+						for (int emitted = 0; emitted <= expected.length; emitted++) {
+							try (var path = new KernelExpansionCursors.Path(graph, start, minHops, contexts, null, state)) {
+								for (int i = 0; i < emitted; i++) {
+									assertTrue(path.next());
+									assertEquals(expected[i], path.value());
+								}
+								assertEquals(expected.length - emitted, path.countRemaining());
+								assertEquals(0L, path.countRemaining());
+								assertFalse(path.next());
+							}
+						}
+					}
+				}
+			}
+			assertEquals(3L, metrics.get("Builds"));
 		}
 		assertEquals(0L, memory.usedBytes());
 	}

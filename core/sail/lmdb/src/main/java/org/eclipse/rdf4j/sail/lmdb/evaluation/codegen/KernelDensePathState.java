@@ -408,8 +408,28 @@ public final class KernelDensePathState implements AutoCloseable {
 		boolean next() {
 			if (entry == null)
 				return false;
-			KernelRuntime.checkCancelled(cancellation);
-			owner.validateSnapshot.run();
+			validate();
+			int code = nextCode();
+			if (code < 0) {
+				close();
+				return false;
+			}
+			value = entry.relation.domain.canonical(code);
+			return true;
+		}
+
+		/** A scalar consumer never needs canonical endpoint IDs. Poll inside the walk and before publication. */
+		long countRemaining() {
+			validate();
+			long count = 0L;
+			while (nextCode() >= 0)
+				count++;
+			validate();
+			return count;
+		}
+
+		/** Both consumers use the same traversal and positive-cycle semantics. Code zero is a valid endpoint. */
+		private int nextCode() {
 			Relation relation = entry.relation;
 			Workspace workspace = entry.workspace;
 			while (true) {
@@ -418,19 +438,15 @@ public final class KernelDensePathState implements AutoCloseable {
 					int neighbor = relation.edges[position++];
 					if (workspace.discover(neighbor)) {
 						workspace.stack[top++] = neighbor;
-						value = relation.domain.canonical(neighbor);
-						return true;
+						return neighbor;
 					}
 					if (positiveStartPending && neighbor == start) {
 						positiveStartPending = false;
-						value = relation.domain.canonical(neighbor);
-						return true;
+						return neighbor;
 					}
 				}
-				if (top == 0) {
-					close();
-					return false;
-				}
+				if (top == 0)
+					return -1;
 				poll();
 				int node = workspace.stack[--top];
 				position = relation.offsets[node];
@@ -443,10 +459,13 @@ public final class KernelDensePathState implements AutoCloseable {
 		}
 
 		private void poll() {
-			if ((++tick & 1023) == 0) {
-				KernelRuntime.checkCancelled(cancellation);
-				owner.validateSnapshot.run();
-			}
+			if ((++tick & 1023) == 0)
+				validate();
+		}
+
+		private void validate() {
+			KernelRuntime.checkCancelled(cancellation);
+			owner.validateSnapshot.run();
 		}
 
 		@Override
