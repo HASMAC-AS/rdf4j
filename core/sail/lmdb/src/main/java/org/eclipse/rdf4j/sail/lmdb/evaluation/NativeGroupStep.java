@@ -1488,6 +1488,8 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				? LmdbNativeCostVectors.setAtATime(arg, row, row.boundMask(),
 						LmdbNativeCostVector.Feature.INTERPRETED_ROW)
 				: quote.vector();
+		// Explicit quotes own the shared root setup in both branches; core re-entry never multiplies it.
+		input = input.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.OPEN, 1D));
 		LmdbNativeCostQuote cost = new LmdbNativeCostQuote(input.plus(LmdbNativeCostVectors.boundedRows(
 				LmdbNativeCostVector.Feature.GROUP_UPDATE, updates, bounds)), LmdbNativeCostVector.zero(),
 				groups, false, false).withInputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));

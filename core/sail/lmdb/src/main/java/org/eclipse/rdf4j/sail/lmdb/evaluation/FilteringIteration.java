@@ -1932,6 +1932,13 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			if (bounds.high() == 0D) {
 				producer = producer.withProvenEmptyOutput();
 			}
+			// An explicit physical quote bypasses the proposal's default OPEN charge. Own it once at this root,
+			// including the unknown-frontier fallback, rather than once for every re-entered core cursor.
+			producer = new LmdbNativeCostQuote(
+					producer.startup().plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.OPEN, 1D)),
+					producer.streaming(), producer.outputRows(), producer.ordered(), producer.distinct(),
+					producer.chunked(),
+					producer.inputSpread(), producer.outputProvenEmpty());
 			LmdbNativeCostQuote costQuote = unorderedRootConsumerQuote(
 					producer.withInputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask())),
 					quote == null ? rows : quote.physicalRows(),
