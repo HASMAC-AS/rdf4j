@@ -28,6 +28,7 @@ import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -277,7 +278,8 @@ public final class DenseIdQueryBenchmark {
 			connection.begin();
 			if (options.star()) {
 				for (int root = 0; root < options.size; root++) {
-					IRI subject = values.createIRI(NS, "r" + root);
+					Resource subject = options.fixture.equals("star-mixed") && (root & 1) != 0
+							? values.createBNode("blank" + root) : values.createIRI(NS, "r" + root);
 					for (int predicate = 0; predicate < options.predicates; predicate++) {
 						if (present(options, root, predicate)) {
 							IRI p = values.createIRI(NS, "p" + predicate);
@@ -308,7 +310,8 @@ public final class DenseIdQueryBenchmark {
 			// One 1/8-density column exercises the sparse degree/rank representation.
 			return predicate != 0 || (root & 7) == 0;
 		}
-		return options.fixture.equals("star-full") || (root & 31) == 0
+		return options.fixture.equals("star-full") || options.fixture.equals("star-mixed")
+				|| (root & 31) == 0
 				|| (mix(root * 0x9e3779b97f4a7c15L + predicate * 0x632be59bd9b4e019L) & 3) != 0;
 	}
 
@@ -475,7 +478,8 @@ public final class DenseIdQueryBenchmark {
 					integer(args, "--warmup-ms", 3000), integer(args, "--measure-ms", 500),
 					Long.parseLong(args.getOrDefault("--max-bytes", Long.toString(32L << 20))),
 					Path.of(args.get("--store")).toAbsolutePath(), args.containsKey("--verify-only"));
-			if (!Set.of("star-full", "star-selective", "star-sparse", "chain-single", "chain-repeated", "path-tiny", "path-all-pairs").contains(result.fixture)
+			if (!Set.of("star-full", "star-selective", "star-sparse", "star-mixed", "chain-single", "chain-repeated",
+					"path-tiny", "path-all-pairs").contains(result.fixture)
 					|| !Set.of("automatic", "interpreted", "generated").contains(result.strategy)
 					|| !Set.of("prepare_each", "reuse_prepared").contains(result.lifecycle)
 					|| !Set.of("mixed", "distinct", "same").contains(result.startsMode)

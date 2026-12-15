@@ -36,6 +36,7 @@ CASES = {
     **{f"star-selective-{p}": {"fixture": "star-selective", "size": 8192, "predicates": p}
        for p in (4, 8, 16)},
     "star-sparse-16": {"fixture": "star-sparse", "size": 8192, "predicates": 16},
+    "star-mixed-4": {"fixture": "star-mixed", "size": 8192, "predicates": 4},
     "chain-single": {"fixture": "chain-single", "size": 4096},
     "chain-repeated": {"fixture": "chain-repeated", "size": 4096, "starts": 32},
     "path-tiny": {"fixture": "path-tiny", "size": 65536},
