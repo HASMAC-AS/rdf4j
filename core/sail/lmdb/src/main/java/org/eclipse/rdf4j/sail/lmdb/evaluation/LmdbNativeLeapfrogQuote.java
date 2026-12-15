@@ -280,8 +280,12 @@ final class LmdbNativeLeapfrogQuote {
 		double logical = Math.min(output.high(), multiply(physical, multiplicity));
 		if (possibleParallel) {
 			// The worker queue publishes expanded scalar bags, even when the serial cursor can transfer a weight.
+			boolean partialPage = preferredParallel && entries > 0D && logical / entries <= 512D;
 			work.add(occurrences(Feature.REPLAY_PUBLICATION_ROW, preferredParallel ? logical : 0D, output.high()),
-					preferredParallel ? logical : 0D, 512);
+					partialPage ? entries : preferredParallel ? logical : 0D, partialPage ? 1 : 512);
+		}
+		if (preferredParallel) {
+			work.buffered(logical, entries);
 		}
 		return work.quote(LmdbNativeCostVector.zero(), logical, preferredParallel ? logical : physical, output);
 	}
@@ -484,6 +488,25 @@ final class LmdbNativeLeapfrogQuote {
 			if (quote.chunks() != null) {
 				chunks = chunks == null ? quote.chunks() : chunks.withIndependentPhase(quote.chunks());
 			}
+		}
+
+		/** Every worker preparation phase precedes publication of a complete page or the entry's final partial page. */
+		void buffered(double logical, double entries) {
+			if (chunks == null || !(logical > 0D) || !(entries > 0D)
+					|| !Double.isFinite(logical) || !Double.isFinite(entries)) {
+				return;
+			}
+			// A new parallel cursor is opened for each outer entry. If its expected bag fits in a partial page,
+			// round to one such entry, rather than assuming that one page spans several separately closed cursors.
+			boolean partialPage = logical / entries <= 512D;
+			chunks = buffered(chunks, partialPage ? entries : logical, partialPage ? 1 : 512);
+		}
+
+		private static ChunkedWork buffered(ChunkedWork phase, double population, int pageSize) {
+			return new ChunkedWork(phase.rawRootWork(), phase.descendantWork(), phase.rootCount(),
+					phase.acceptedRootCount(), phase.batchSize(), phase.perChunkSetup(), phase.setupBatchSize(),
+					phase.independent() == null ? null : buffered(phase.independent(), population, pageSize),
+					new LmdbNativeCostQuote.BufferedConsumer(population, pageSize));
 		}
 
 		Quote quote(LmdbNativeCostVector emission, double logical, double physical, RowBounds bounds) {

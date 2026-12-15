@@ -157,6 +157,15 @@ class LmdbNativeLeapfrogParallelCostTest {
 		}
 	}
 
+	@Test
+	void theFirstParallelRowPaysForItsSourcePreparationPage() throws IOException {
+		Run parallel = quoteAndDrain(2);
+		assertThat(parallel.quote.vector().expected(Feature.SCANNED_ROW)).isEqualTo(44D);
+		assertThat(parallel.quote.rowQuote().forSlice(1D).expected(Feature.SCANNED_ROW))
+				.as("all four outputs fit a partial page, which is published only after a worker drains its ranges")
+				.isEqualTo(44D);
+	}
+
 	private static Run quoteAndDrain(int threads) throws IOException {
 		System.setProperty(THREADS, Integer.toString(threads));
 		Snapshot snapshot = new Snapshot();
