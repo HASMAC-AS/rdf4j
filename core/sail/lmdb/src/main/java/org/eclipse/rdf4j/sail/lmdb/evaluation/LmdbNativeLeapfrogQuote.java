@@ -133,14 +133,24 @@ final class LmdbNativeLeapfrogQuote {
 						entries, entryBounds), entries);
 			}
 		}
+		BoundMembers bound = boundMembers(patterns, existential, row, boundMask, entries, entryBounds, work);
+		if (bound == null) {
+			return null;
+		}
+		entries = bound.entries();
+		entryBounds = new RowBounds(0D, bound.high());
 		if (freeMask == 0L) {
-			return fullyBound(patterns, existential, row, boundMask, entries, entryBounds, work);
+			RowBounds output = new RowBounds(0D,
+					upper(entryBounds.high(), bagHigh(patterns, existential, row, boundMask)));
+			return work.quote(LmdbNativeCostVector.zero(),
+					Math.min(output.high(), multiply(entries, bound.multiplicity())),
+					Math.min(entries, output.high()), output);
 		}
 		int[] order = LmdbNativeLeapfrogJoin.LeapfrogCursor.chooseOrder(patterns, freeMask);
 		double[] prefixes = new double[order.length];
 		double tuples = 1D;
 		double tupleHigh = 1D;
-		double multiplicity = 1D;
+		double multiplicity = bound.multiplicity();
 		double cachedValues = 0D;
 		double firstCandidates = 0D;
 		boolean preferredParallel = false;
@@ -276,31 +286,58 @@ final class LmdbNativeLeapfrogQuote {
 		return work.quote(LmdbNativeCostVector.zero(), logical, preferredParallel ? logical : physical, output);
 	}
 
-	private static Quote fullyBound(PatternPlan[] patterns, boolean[] existential, RowState row, long mask,
+	/** Entry-bound members remain constraints even when another member still introduces a free variable. */
+	private record BoundMembers(double entries, double high, double multiplicity) {
+	}
+
+	private static BoundMembers boundMembers(PatternPlan[] patterns, boolean[] existential, RowState row, long mask,
 			double entries, RowBounds entryBounds, Preparation work) {
-		double logical = entries;
+		double multiplicity = 1D;
 		double active = entries;
 		double activeHigh = entryBounds.high();
 		for (int p = 0; p < patterns.length; p++) {
+			if ((patterns[p].producedMask() & ~mask) != 0L) {
+				continue;
+			}
 			double rows = expected(patterns[p], row, mask);
 			if (Double.isNaN(rows)) {
 				return null;
 			}
-			work.add(repeated(scanFrontier(patterns[p], row, mask, rows, false), active, activeHigh), active);
+			LmdbNativeCostVector probe = scanFrontier(patterns[p], row, mask, rows, false);
+			// The outer cursor owns these checks and weights. Fresh parallel worker cursors inherit the proof,
+			// including members completed by the root frontier, rather than probing or multiplying them again.
+			work.add(repeated(existential[p] ? firstWitness(probe, rows) : probe, active, activeHigh), active);
 			if (!existential[p]) {
-				logical = multiply(logical, rows);
+				multiplicity = multiply(multiplicity, rows);
 			}
 			if (rows == 0D) {
 				active = 0D;
-				logical = 0D;
+				multiplicity = 0D;
 			}
 			if (LmdbNativeCostVectors.rowBounds(patterns[p], row, mask).high() == 0D) {
 				activeHigh = 0D;
 			}
 		}
-		RowBounds output = new RowBounds(0D, upper(entryBounds.high(), bagHigh(patterns, existential, row, mask)));
-		return work.quote(LmdbNativeCostVector.zero(), Math.min(logical, output.high()),
-				Math.min(active, output.high()), output);
+		return new BoundMembers(active, activeHigh, multiplicity);
+	}
+
+	/** An existential member reads one matching quad, while residual index scanning can still visit every candidate. */
+	private static LmdbNativeCostVector firstWitness(LmdbNativeCostVector probe, double matchingRows) {
+		var work = LmdbNativeCostVector.builder();
+		for (Feature feature : Feature.values()) {
+			if (feature == Feature.SCANNED_ROW) {
+				// A context-leading index can scan residual S/P/O candidates even when all visible slots are bound.
+				// Keep the scan density of the access estimate; a zero-row expectation still drains that access.
+				double scanned = probe.expected(feature) / Math.max(1D, matchingRows);
+				work.add(feature, Math.min(scanned, Math.min(1D, probe.low(feature))), scanned, probe.high(feature));
+			} else {
+				boolean row = feature == Feature.DECODED_ROW || feature == Feature.BATCH_ROW;
+				work.add(feature, row ? Math.min(1D, probe.low(feature)) : probe.low(feature),
+						row ? Math.min(1D, probe.expected(feature)) : probe.expected(feature),
+						row ? Math.min(1D, probe.high(feature)) : probe.high(feature));
+			}
+		}
+		return work.build();
 	}
 
 	private static LmdbNativeCostVector frontier(PatternPlan pattern, RowState row, long mask, Boolean bySubject,

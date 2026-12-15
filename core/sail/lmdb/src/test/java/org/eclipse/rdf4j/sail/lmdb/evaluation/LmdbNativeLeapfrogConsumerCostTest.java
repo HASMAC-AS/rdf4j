@@ -85,6 +85,32 @@ class LmdbNativeLeapfrogConsumerCostTest {
 		}
 	}
 
+	@Test
+	void aBeforeStageStillPricesTheFullyBoundCoreMemberOnce() {
+		RowState row = row(12L, 3D, 1L);
+		try {
+			ValuesPlan before = new ValuesPlan(new ValuesRow[] {
+					new ValuesRow(new int[] { 0, 2 }, new long[] { 100L, 300L }) });
+			SlotPlan[] children = new SlotPlan[4];
+			children[0] = before;
+			System.arraycopy(triangle(12L, 128D), 0, children, 1, 3);
+			MultiJoinPlan input = new MultiJoinPlan(children, new MaskedFilter[0]);
+			LmdbNativeLeapfrogJoin.Shape shape = LmdbNativeLeapfrogJoin.shape(input, 0L);
+			assertThat(shape).isNotNull();
+			assertThat(shape.before()).containsExactly(before);
+			assertThat(shape.core()).hasSize(3);
+			LmdbNativeLeapfrogQuote.Quote quote = LmdbNativeLeapfrogQuote.quote(shape, row, 0L);
+			assertThat(quote).isNotNull();
+			assertThat(quote.vector().expected(Feature.INDEX_SEEK))
+					.as("the already bound closing edge is still checked once, before entering the free B level")
+					.isGreaterThanOrEqualTo(3D);
+			assertThat(quote.rows()).as("the closing edge's three contexts multiply the other two edge bags")
+					.isEqualTo(27D);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
 	private static LmdbNativeCostQuote groupQuote(RowState row, PatternPlan[] triangle) throws Exception {
 		MultiJoinPlan input = new MultiJoinPlan(triangle, new MaskedFilter[0]);
 		assertThat(LmdbNativeLeapfrogJoin.shape(input, 0L)).isNotNull();
