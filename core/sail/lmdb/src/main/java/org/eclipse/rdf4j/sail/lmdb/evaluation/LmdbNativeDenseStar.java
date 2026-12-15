@@ -151,8 +151,10 @@ final class LmdbNativeDenseStar {
 				long columnBytes = 0L;
 				for (RootData column : data) {
 					columnBytes += 64L + arrayBytes(words, Long.BYTES);
-					columnBytes += dense(column.size, coordinates) ? arrayBytes(coordinates, Long.BYTES)
-							: arrayBytes(words, column.size <= 0xffff ? Short.BYTES : Integer.BYTES);
+					if (column.size != coordinates) {
+						columnBytes += dense(column.size, coordinates) ? arrayBytes(coordinates, Long.BYTES)
+								: arrayBytes(words, column.size <= 0xffff ? Short.BYTES : Integer.BYTES);
+					}
 				}
 				long peakBytes = FIXED_BYTES + inputBytes + columnBytes;
 				if (peakBytes > cap || !memory.tryGrowIfAvailable(columnBytes)) {
@@ -362,6 +364,20 @@ final class LmdbNativeDenseStar {
 
 		Column(RootData data, long base, int shift, int coordinates, CursorCancellation cancellation) {
 			presence = new long[(coordinates + 63) >>> 6];
+			// Capture proved strict order and every key maps injectively into this grid. A full column thus
+			// already has degree[code] at counts[code], even when context filtering shortened the input.
+			if (data.size == coordinates) {
+				denseCounts = data.counts;
+				sparseCounts = null;
+				shortPrefix = null;
+				intPrefix = null;
+				for (int word = 0; word < presence.length; word++) {
+					cancellation.poll();
+					presence[word] = -1L;
+				}
+				presence[presence.length - 1] >>>= (presence.length << 6) - coordinates;
+				return;
+			}
 			boolean dense = dense(data.size, coordinates);
 			denseCounts = dense ? new long[coordinates] : null;
 			sparseCounts = dense ? null : data.counts;

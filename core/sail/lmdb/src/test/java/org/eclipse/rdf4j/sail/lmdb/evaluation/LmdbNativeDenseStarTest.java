@@ -68,6 +68,22 @@ class LmdbNativeDenseStarTest {
 	}
 
 	@Test
+	void completeColumnsReuseTheirCapturedCountsWithinTheBuildCap() throws Exception {
+		// 513 roots leave one live bit in the final word. The cap fits captured keys, counts and presence,
+		// but not a second degree vector. Unequal, varying degrees expose indexing or tail-bit errors.
+		System.setProperty(LmdbNativeDenseStar.MAX_BYTES_PROPERTY, "39000");
+		ColumnData[] data = new ColumnData[4];
+		for (int i = 0; i < data.length; i++) {
+			int column = i;
+			data[i] = new ColumnData(513, row -> 15L + 8L * row, row -> 1L + column + row % 3, -1L, false);
+		}
+		try (Fixture fixture = new Fixture(data, ContextConstraint.UNRESTRICTED, 1L << 20)) {
+			assertEquals(171L * (24L + 120L + 360L), fixture.count());
+			assertEquals(0L, fixture.manager.usedBytes());
+		}
+	}
+
+	@Test
 	void sparseHolesAndWordBoundariesKeepExactDegreeRank() throws Exception {
 		ColumnData[] data = new ColumnData[4];
 		for (int column = 0; column < data.length; column++) {
