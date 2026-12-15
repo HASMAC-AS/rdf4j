@@ -522,11 +522,11 @@ final class LmdbNativePlanExecutionProfile {
 		}
 		if (filter instanceof StatementPatternExistsFilter exists) {
 			PatternPlan pattern = new PatternPlan(exists.s, exists.p, exists.o, exists.c, exists.contexts,
-					exists.namedContextScope, 1D);
+					exists.namedContextScope, null, "", null, 1D, exists.accessProfile);
 			if (directWitness) {
 				return kernelWitness(pattern, rows, mask);
 			}
-			// one probe per row (memoised on the varying slots; consecutive repeats are free), one record each
+			// One probe per row (memoised on the varying slots); finding one record can require residual scanning.
 			return firstMatch(LmdbNativeCostVectors.pattern(pattern, row, mask)).scale(rows)
 					.plus(perRow(Feature.MEMBERSHIP_TEST, rows));
 		}
@@ -756,15 +756,23 @@ final class LmdbNativePlanExecutionProfile {
 
 	/** A pattern's first returned record may follow many scanned index keys or directory entries. */
 	private static LmdbNativeCostVector firstMatch(LmdbNativeCostVector access) {
+		if (access.high(Feature.SORT_N_LOG2_N) > 0D) {
+			// A blocking access sort collects every matching record before exposing its first witness.
+			return access;
+		}
 		LmdbNativeCostVector.Builder builder = LmdbNativeCostVector.builder();
 		for (Feature feature : Feature.values()) {
 			double high = access.high(feature);
 			if (high <= 0D) {
 				continue;
 			}
-			if (feature == Feature.SCANNED_ROW || feature == Feature.DECODED_ROW) {
+			if (feature == Feature.SCANNED_ROW) {
+				// Preserve the estimated scan/match density. With no expected match, the probe drains its access.
+				double scanned = access.expected(feature) / Math.max(1D, access.expected(Feature.DECODED_ROW));
+				builder.add(feature, Math.min(scanned, Math.min(1D, access.low(feature))), scanned, high);
+			} else if (feature == Feature.DECODED_ROW) {
 				builder.add(feature, Math.min(1D, access.low(feature)), Math.min(1D, access.expected(feature)),
-						feature == Feature.SCANNED_ROW ? high : Math.min(1D, high));
+						Math.min(1D, high));
 			} else {
 				builder.add(feature, access.low(feature), access.expected(feature), high);
 			}
