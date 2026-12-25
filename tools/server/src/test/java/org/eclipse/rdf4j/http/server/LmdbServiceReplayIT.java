@@ -46,6 +46,7 @@ import org.eclipse.rdf4j.repository.config.RepositoryConfig;
 import org.eclipse.rdf4j.repository.http.HTTPRepository;
 import org.eclipse.rdf4j.repository.manager.RemoteRepositoryManager;
 import org.eclipse.rdf4j.repository.sail.config.SailRepositoryConfig;
+import org.eclipse.rdf4j.sail.lmdb.Chunks;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -58,7 +59,7 @@ import com.sun.net.httpserver.HttpServer;
 /** End-to-end coverage for SERVICE results during dictionary and TripleStore map growth. */
 public class LmdbServiceReplayIT {
 
-	private static final long TRIPLE_GROWTH_MAP_SIZE = 8L * 1024L * 1024L;
+	private static final long TRIPLE_GROWTH_MAP_SIZE = 1L * 1024L * 1024L;
 	private static final long TRIPLE_GROWTH_VALUE_MAP_SIZE = 128L * 1024L * 1024L;
 	private static final long VALUE_GROWTH_MAP_SIZE = 32L * 1024L * 1024L;
 	private static final double GROWTH_THRESHOLD = 0.10d;
@@ -67,13 +68,14 @@ public class LmdbServiceReplayIT {
 	private static final int TRIPLE_INDEX_NODE_SLOT_BYTES = 2;
 	private static final int MINIMUM_VARINT_BYTES = 1;
 	private static final int TRIPLE_INDEX_KEY_COMPONENTS = 4;
-	private static final long MINIMUM_TRIPLE_INDEX_BYTES_PER_ROW = TRIPLE_GROWTH_INDEX_COUNT
+	private static final long MINIMUM_TRIPLE_INDEX_BYTES_PER_CHUNK = TRIPLE_GROWTH_INDEX_COUNT
 			* (TRIPLE_INDEX_NODE_SIZE_BYTES + TRIPLE_INDEX_NODE_SLOT_BYTES
 					+ TRIPLE_INDEX_KEY_COMPONENTS * MINIMUM_VARINT_BYTES);
 	private static final long TRIPLE_GROWTH_SOFT_WATERMARK_BYTES = (long) Math
 			.ceil(TRIPLE_GROWTH_MAP_SIZE * GROWTH_THRESHOLD);
 	private static final int TRIPLE_GROWTH_STATEMENT_COUNT = Math.toIntExact(
-			Math.floorDiv(TRIPLE_GROWTH_SOFT_WATERMARK_BYTES, MINIMUM_TRIPLE_INDEX_BYTES_PER_ROW) + 1);
+			Math.floorDiv(TRIPLE_GROWTH_SOFT_WATERMARK_BYTES, MINIMUM_TRIPLE_INDEX_BYTES_PER_CHUNK)
+					* Chunks.MAX_CHUNK_SIZE + 1);
 	private static final String REPOSITORY_ID = "lmdb-service-replay";
 	private static final IRI SUBJECT = Values.iri("urn:rdf4j:lmdb-service-replay:subject");
 	private static final IRI VALUE_PREDICATE = Values.iri("urn:rdf4j:lmdb-service-replay:value");
@@ -317,9 +319,9 @@ public class LmdbServiceReplayIT {
 	}
 
 	private static Model growthStatements(int count) {
-		// For the configured ordinary spoc and posc DBIs, each unique row occupies one leaf entry per index.
-		// Each entry has the 8-byte LmdbFormat.NODE_SIZE, a 2-byte leaf slot, and four nonempty varints of at least
-		// one byte each. The derived count therefore exceeds the 10% soft watermark even at minimum key encoding.
+		// Each spoc and posc entry holds at most Chunks.MAX_CHUNK_SIZE statements. Even ignoring its packed
+		// value, each entry costs one node, one leaf slot and four nonempty varints for the last tuple.
+		// Force the minimum number of entries above the watermark even with perfectly packed chunks.
 		// Reuse a Cartesian vocabulary so this fixture grows the TripleStore without independently exhausting the
 		// dictionary map.
 		Model statements = new LinkedHashModel();

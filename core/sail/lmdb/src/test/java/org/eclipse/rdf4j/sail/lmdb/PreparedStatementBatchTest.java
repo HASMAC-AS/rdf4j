@@ -104,6 +104,23 @@ class PreparedStatementBatchTest {
 	}
 
 	@Test
+	void countSharedNestedTermsOnceAcrossBatchFreeze() {
+		IRI s = VF.createIRI("urn:s");
+		IRI p = VF.createIRI("urn:p");
+		TripleTerm inner = VF.createTripleTerm(s, p, VF.createLiteral("nested"));
+		TripleTerm outer = VF.createTripleTerm(s, p, inner);
+		PreparedStatementBatch.Builder builder = PreparedStatementBatch.builder();
+		builder.add(s, p, outer, null);
+		builder.add(s, p, inner, null);
+		builder.add(VF.createIRI("urn:other"), p, VF.createTripleTerm(s, p, inner), null);
+		PreparedStatementBatch batch = builder.build();
+
+		assertEquals(2, batch.tripleTermCount());
+		assertEquals(6, batch.values().length);
+		assertEquals(2, batch.tripleTermCount());
+	}
+
+	@Test
 	void predicateValueIndexesAreDistinctAndFrequencyOrdered() {
 		IRI firstPredicate = VF.createIRI("urn:predicate:first");
 		IRI secondPredicate = VF.createIRI("urn:predicate:second");

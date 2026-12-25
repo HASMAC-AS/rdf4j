@@ -690,8 +690,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private static final int TERM_INDEX_REBUILD_BATCH_SIZE = 2_048;
 	/** A key holds four varints, so this is the longest varint. */
 	private static final long MAX_VARINT_BYTES = TripleIndex.MAX_KEY_LENGTH / 4;
-	/** Bound on a chunk header: the tuple-count varint and a length varint and flag byte per column, plus one byte. */
-	private static final long CHUNK_HEADER_MAX_BYTES = 4L * (MAX_VARINT_BYTES + 1L) + MAX_VARINT_BYTES + 1L;
+	/** Count, then a width, flags and a distance per column. The last tuple is the key, not a value row. */
+	private static final long CHUNK_HEADER_MAX_BYTES = MAX_VARINT_BYTES + 4L * (2L + MAX_VARINT_BYTES);
+	private static final long MAX_TERM_CHUNK_BYTES = CHUNK_HEADER_MAX_BYTES
+			+ (Chunks.MAX_CHUNK_SIZE - 1L) * 4L * Long.BYTES;
 	/**
 	 * Worst-case map growth for writing one record into one chunked term index: the tuple's suffix in a chunk value (at
 	 * most one full key plus its sign bits), at most one new chunk when the insert splits a full chunk (an anchor key
@@ -8892,8 +8894,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			for (TripleIndex index : termWriteIndexes) {
 				// One logical insertion/deletion can rewrite an existing chunk and split off a second one.
 				long chunkPuts = multiply(footprint.tripleRecords, 2L);
-				long chunkBytes = multiply(chunkPuts, leafEntryBytes(TripleIndex.MAX_KEY_LENGTH, 4096L));
-				long chunkOverflowPages = multiply(chunkPuts, overflowPages(4096L, pageSize));
+				long chunkBytes = multiply(chunkPuts, termChunkEntryBytes());
+				long chunkOverflowPages = multiply(chunkPuts, termChunkOverflowPages());
 				PreparedDatabaseReservation triples = preparedDatabaseReservation(txn, index.getDB(true), stat,
 						chunkPuts, Math.max(footprint.tripleEntryBytes, chunkBytes), chunkOverflowPages);
 				pages = add(pages, triples.pages());
@@ -9303,10 +9305,29 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	/** Prepared batches already intern nested terms, predicates and graph names alongside subjects and objects. */
-	long preparedValueHint(int distinctValues) {
-		// Two structural pages for each forward, reverse and reference-count put, plus the lexical payload.
-		return saturatedEstimateMultiply(distinctValues,
+	long preparedValueHint(int distinctValues, int tripleTerms) {
+		long hint = saturatedEstimateMultiply(distinctValues,
 				6L * pageSize + DictionaryByteEstimate.UNINSPECTED_VALUE_BYTES);
+		if (tripleTerms == 0) {
+			return hint;
+		}
+		// The three component references fit the ordinary allowance. Each term index can additionally
+		// rewrite and split a chunk. Mirror allocationReservation without scanning the batch again.
+		long puts = 2L * tripleTerms;
+		long structural = saturatedEstimateMultiply(puts, 2L + termChunkOverflowPages());
+		long payload = pageCeiling(multiply(puts, termChunkEntryBytes()), pageSize - LMDB_PAGE_HEADER_BYTES);
+		long perIndex = saturatedEstimateMultiply(1L + structural + payload, pageSize);
+		return saturatedEstimateAdd(hint, saturatedEstimateMultiply(termWriteIndexes.size(), perIndex));
+	}
+
+	private static long termChunkEntryBytes() {
+		return leafEntryBytes(TripleIndex.MAX_KEY_LENGTH, MAX_TERM_CHUNK_BYTES);
+	}
+
+	private long termChunkOverflowPages() {
+		return needsOverflow(TripleIndex.MAX_KEY_LENGTH, MAX_TERM_CHUNK_BYTES, pageSize)
+				? overflowPages(MAX_TERM_CHUNK_BYTES, pageSize)
+				: 0L;
 	}
 
 	/** Ordinary writes resolve one native batch at a time, even when the frozen input is much larger. */

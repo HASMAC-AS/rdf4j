@@ -6451,10 +6451,13 @@ class LmdbSailStore implements SailStore {
 					}
 					if (prepared && (!tripleStore.isEmpty() || !valueStore.canStartFreshValueSession())) {
 						valueEstimate = valueStore.ordinaryFrozenWriteHint(rows, bulkOperationSize, namedContexts);
-					} else if (prepared && retained.coverage.frozenAdditionCount() == rows) {
-						// A single prepared batch will know the exact number of distinct terms before native start.
+					} else if (prepared) {
+						// Metadata can hide the frozen count. Keep the row estimate then, but refine it if
+						// approveAllBulk actually receives all staged rows in one prepared batch.
 						retained.sizePreparedBatch = true;
-						valueEstimate = 0L;
+						if (retained.coverage.frozenAdditionCount() == rows) {
+							valueEstimate = 0L;
+						}
 					}
 				}
 			}
@@ -12119,7 +12122,7 @@ class LmdbSailStore implements SailStore {
 				PreparedStatementBatch batch = preparedBatch(approved, overrideContexts, rows.size());
 				if (batch != null) {
 					publication.retainedFlush.sizePreparedBatch = false;
-					long hint = valueStore.preparedValueHint(batch.values().length);
+					long hint = valueStore.preparedValueHint(batch.values().length, batch.tripleTermCount());
 					if (valueStore.growthLikely(hint)) {
 						try (var suspension = SailWriteContinuation.suspend(sinkStoreAccessLock)) {
 							growForEstimates(publication.owner, 0L, hint);

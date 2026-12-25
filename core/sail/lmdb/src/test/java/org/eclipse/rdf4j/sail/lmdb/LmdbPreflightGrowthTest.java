@@ -439,16 +439,18 @@ class LmdbPreflightGrowthTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(ints = { 4, 1024, 1 << 30 })
-	void preparedClosureForecastCoversSharedNestedValues(int operationSize, @TempDir File dataDir) {
+	@CsvSource({ "4,", "1024,", "1073741824,", "1024,'opsc,posc'" })
+	void preparedClosureForecastCoversSharedNestedValues(int operationSize, String termIndexes, @TempDir File dataDir) {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setTripleDBSize(1024L * 1024L)
 				.setValueDBSize(1024L * 1024L)
 				.setBulkOperationSize(operationSize)
+				.setTripleTermIndexes(termIndexes)
 				.setForceSync(false);
 		ProbeStore store = new ProbeStore(dataDir, config);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		try {
+			store.firstNativeValueMap.set(0L);
 			IRI predicate = VF.createIRI("urn:preflight:predicate");
 			IRI graph = VF.createIRI("urn:preflight:graph");
 			Value shared = VF.createTripleTerm(graph, predicate,
@@ -467,6 +469,10 @@ class LmdbPreflightGrowthTest {
 				}
 				connection.commit();
 				assertTrue(store.preparedReservations.get() > 0, "the real fresh prepared native route must be used");
+				long reservation = store.firstPreparedReservation.get();
+				long initialCapacity = store.firstNativeValueMap.get();
+				assertTrue(reservation > 0 && initialCapacity >= reservation,
+						() -> "first native value map: " + initialCapacity + ", required bytes: " + reservation);
 				assertEquals(replaysBefore, store.getBackingStore().growthMetricsSnapshot().statementReplays(),
 						"the native prepared closure must fit before its first write across operation boundaries");
 				assertEquals(2051, connection.size());
@@ -687,6 +693,7 @@ class LmdbPreflightGrowthTest {
 		private final AtomicLong estimatedTripleRows = new AtomicLong();
 		private final AtomicLong sampleForecast = new AtomicLong(-1L);
 		private final AtomicInteger preparedReservations = new AtomicInteger();
+		private final AtomicLong firstPreparedReservation = new AtomicLong();
 		private final AtomicLong firstNativeValueMap = new AtomicLong();
 		private final AtomicInteger legacyEstimates = new AtomicInteger();
 		private final boolean legacy;
@@ -736,6 +743,11 @@ class LmdbPreflightGrowthTest {
 						public void startTransaction(boolean resize) throws IOException {
 							firstNativeValueMap.compareAndSet(0L, mapSizeBytes());
 							super.startTransaction(resize);
+						}
+
+						@Override
+						void observePreparedValueReservationForTest(long requiredBytes) {
+							firstPreparedReservation.compareAndSet(0L, requiredBytes);
 						}
 
 						@Override

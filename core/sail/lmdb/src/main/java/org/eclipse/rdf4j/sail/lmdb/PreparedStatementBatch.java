@@ -34,6 +34,7 @@ final class PreparedStatementBatch extends AbstractList<Statement> implements Ra
 	private int[] quads;
 	private int[] predicateValueIndexes;
 	private Builder builder;
+	private int tripleTermCount;
 
 	private PreparedStatementBatch(Builder builder) {
 		this.builder = builder;
@@ -68,6 +69,7 @@ final class PreparedStatementBatch extends AbstractList<Statement> implements Ra
 		private int[] quads;
 		private int[] statementTable;
 		private int count;
+		private int tripleTermCount;
 
 		private Builder(int expectedSize) {
 			int initialStatements = Math.max(1, expectedSize);
@@ -86,12 +88,10 @@ final class PreparedStatementBatch extends AbstractList<Statement> implements Ra
 
 		private boolean add(Resource subject, IRI predicate, Value object, Resource context,
 				boolean filterDuplicate) {
-			int subjectId = valueId(subject, valueIds, identityValueIds, values);
-			int predicateId = valueId(predicate, valueIds, identityValueIds, values);
-			int objectId = valueId(object, valueIds, identityValueIds, values);
-			int contextId = context == null
-					? NULL_CONTEXT_ID
-					: valueId(context, valueIds, identityValueIds, values);
+			int subjectId = valueId(subject);
+			int predicateId = valueId(predicate);
+			int objectId = valueId(object);
+			int contextId = context == null ? NULL_CONTEXT_ID : valueId(context);
 			int statementSlot = -1;
 			if (filterDuplicate) {
 				ensureStatementTable();
@@ -124,6 +124,31 @@ final class PreparedStatementBatch extends AbstractList<Statement> implements Ra
 
 		PreparedStatementBatch build() {
 			return new PreparedStatementBatch(this);
+		}
+
+		private int valueId(Value value) {
+			int identitySlot = identityValueIds.slot(value);
+			int existing = identityValueIds.get(value, identitySlot);
+			if (existing != 0) {
+				return existing - 1;
+			}
+			existing = valueIds.get(value);
+			if (existing != 0) {
+				identityValueIds.put(value, existing, identitySlot);
+				return existing - 1;
+			}
+			if (value instanceof TripleTerm triple) {
+				tripleTermCount++;
+				valueId(triple.getSubject());
+				valueId(triple.getPredicate());
+				valueId(triple.getObject());
+			}
+			int id = values.size();
+			int storedId = id + 1;
+			valueIds.put(value, storedId);
+			identityValueIds.put(value, storedId, identitySlot);
+			values.add(value);
+			return id;
 		}
 
 		private int statementSlot(int subjectId, int predicateId, int objectId, int contextId) {
@@ -180,29 +205,8 @@ final class PreparedStatementBatch extends AbstractList<Statement> implements Ra
 		}
 	}
 
-	private static int valueId(Value value, ObjectIntHashMap<Value> valueIds,
-			IdentityValueIntCache identityValueIds, ArrayList<Value> values) {
-		int identitySlot = identityValueIds.slot(value);
-		int existing = identityValueIds.get(value, identitySlot);
-		if (existing != 0) {
-			return existing - 1;
-		}
-		existing = valueIds.get(value);
-		if (existing != 0) {
-			identityValueIds.put(value, existing, identitySlot);
-			return existing - 1;
-		}
-		if (value instanceof TripleTerm triple) {
-			valueId(triple.getSubject(), valueIds, identityValueIds, values);
-			valueId(triple.getPredicate(), valueIds, identityValueIds, values);
-			valueId(triple.getObject(), valueIds, identityValueIds, values);
-		}
-		int id = values.size();
-		int storedId = id + 1;
-		valueIds.put(value, storedId);
-		identityValueIds.put(value, storedId, identitySlot);
-		values.add(value);
-		return id;
+	int tripleTermCount() {
+		return builder == null ? tripleTermCount : builder.tripleTermCount;
 	}
 
 	@Override
@@ -290,6 +294,7 @@ final class PreparedStatementBatch extends AbstractList<Statement> implements Ra
 		Builder current = builder;
 		if (current != null) {
 			values = current.values.toArray(Value[]::new);
+			tripleTermCount = current.tripleTermCount;
 			int usedQuadSlots = Math.multiplyExact(current.count, 4);
 			quads = current.quads.length == usedQuadSlots
 					? current.quads
