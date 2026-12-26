@@ -13,10 +13,21 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.io.File;
+import java.io.IOException;
 import java.lang.reflect.Field;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
@@ -24,9 +35,11 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -160,6 +173,89 @@ public class LmdbNativeLeftJoinHashTest {
 					+ "  OPTIONAL { ?s ?p ?tag FILTER(" + filter + ") }\n"
 					+ "}"), true);
 		}
+	}
+
+	@Test
+	void throwingPayloadFilterRestoresTheLeftRow() throws IOException {
+		RowState row = rowWithSubject();
+		int mark = row.mark();
+		assertThat(row.view.size()).isOne();
+		var failure = new IllegalStateException("controlled filter failure");
+		PatternPayloadProbe probe = fixedPredicateProbe(current -> {
+			assertThat(current.slots).containsExactly(11L, 7L, 13L);
+			assertThat(current.view.size()).isEqualTo(3);
+			throw failure;
+		});
+		try (RowCursor cursor = probe.open(row)) {
+			assertThatThrownBy(cursor::next).isSameAs(failure);
+			assertThat(row.mark()).isEqualTo(mark);
+		} finally {
+			probe.close();
+		}
+		assertThat(row.slots).containsExactly(11L, UNKNOWN, UNKNOWN);
+		assertThat(row.boundMask()).isOne();
+		assertThat(row.view.size()).isOne();
+	}
+
+	@Test
+	void conflictingPredicateSkipsBothHashBuildAndPayloadTraversal() throws IOException {
+		RowState row = rowWithSubject();
+		PatternPayloadProbe probe = fixedPredicateProbe(null);
+		int mark = row.mark();
+		try {
+			row.bind(1, 99L);
+			assertConflictMiss(probe, row);
+			verify(row.source, never()).newProbe(any());
+
+			// A compatible left row now builds the table for this same subject.
+			row.rollback(mark);
+			row.bind(1, 7L);
+			try (RowCursor cursor = probe.open(row)) {
+				assertThat(cursor.next()).isTrue();
+				assertThat(row.slots).containsExactly(11L, 7L, 13L);
+			}
+			assertThat(row.slots).containsExactly(11L, 7L, UNKNOWN);
+
+			row.rollback(mark);
+			row.bind(1, 99L);
+			assertConflictMiss(probe, row);
+		} finally {
+			probe.close();
+		}
+	}
+
+	private static void assertConflictMiss(PatternPayloadProbe probe, RowState row) throws IOException {
+		int mark = row.mark();
+		try (RowCursor cursor = probe.open(row)) {
+			if (cursor instanceof PayloadCursor payload) {
+				assertThat(payload.nextEntry).as("no payload chain to traverse").isZero();
+			}
+			assertThat(cursor.next()).isTrue();
+			assertThat(row.slots).containsExactly(11L, 99L, UNKNOWN);
+			assertThat(cursor.next()).isFalse();
+		}
+		assertThat(row.mark()).isEqualTo(mark);
+		assertThat(row.boundMask()).isEqualTo(3L);
+	}
+
+	private static PatternPayloadProbe fixedPredicateProbe(NativeBooleanFilter filter) {
+		PatternPlan pattern = new PatternPlan(Term.slot(0), Term.constantSlot(1, 7L), Term.slot(2),
+				Term.unbound(), ContextConstraint.UNRESTRICTED, false, 1D);
+		return PatternPayloadProbe.tryCreate(filter == null ? pattern : new FilterPlan(pattern, filter, 7L));
+	}
+
+	private static RowState rowWithSubject() throws IOException {
+		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class, CALLS_REAL_METHODS);
+		RecordIterator records = mock(RecordIterator.class, CALLS_REAL_METHODS);
+		when(records.next()).thenReturn(new long[] { 11L, 7L, 13L, 1L }).thenReturn(null);
+		when(source.statements(UNKNOWN, 7L, UNKNOWN, UNKNOWN)).thenReturn(records);
+		NativeSlotLayout layout = new NativeSlotLayout(Map.of("s", 0, "p", 1, "o", 2), null);
+		layout.freeze(List.of("s", "p", "o"));
+		RowState row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, UNKNOWN);
+		row.recomputeBoundMask();
+		row.bind(0, 11L);
+		return row;
 	}
 
 	@Test

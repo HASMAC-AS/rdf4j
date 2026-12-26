@@ -458,22 +458,21 @@ final class LmdbNativeFactorizedRows {
 		if ((fresh & subjectBit) == 0L || (fresh & objectBit) == 0L) {
 			return null;
 		}
-		long liveMask = split.laterNeedsAfterRoot | outputMask | split.depth0FilterMask | requiredPrefixMask;
+		long liveMask = split.laterNeedsAfterRoot | outputMask | requiredPrefixMask;
+		for (int f = 0; f < filters.length; f++) {
+			if (filterDepth[f] == 0) {
+				liveMask |= filters[f].mask;
+			}
+		}
 		boolean subjectDead = (subjectBit & liveMask) == 0L;
 		boolean objectDead = (objectBit & liveMask) == 0L;
 		if (subjectDead == objectDead) {
 			// Both dead (a pure existence root, no join to drive) or both live: keep the flat enumeration.
 			return null;
 		}
-		ArrayList<NativeBooleanFilter> rootFilters = new ArrayList<>();
-		for (int f = 0; f < filters.length; f++) {
-			if (filterDepth[f] == 0) {
-				rootFilters.add(filters[f].filter);
-			}
-		}
 		boolean bySubject = objectDead;
 		int liveSlot = objectDead ? root.s.slot : root.o.slot;
-		return new KeysOnlyRoot(root, bySubject, liveSlot, rootFilters.toArray(new NativeBooleanFilter[0]));
+		return new KeysOnlyRoot(root, bySubject, liveSlot);
 	}
 
 	/** The detected keys-only root: which adjacency side to enumerate and which slot its keys bind. */
@@ -481,13 +480,11 @@ final class LmdbNativeFactorizedRows {
 		final PatternPlan pattern;
 		final boolean bySubject;
 		final int liveSlot;
-		final NativeBooleanFilter[] depth0Filters;
 
-		KeysOnlyRoot(PatternPlan pattern, boolean bySubject, int liveSlot, NativeBooleanFilter[] depth0Filters) {
+		KeysOnlyRoot(PatternPlan pattern, boolean bySubject, int liveSlot) {
 			this.pattern = pattern;
 			this.bySubject = bySubject;
 			this.liveSlot = liveSlot;
-			this.depth0Filters = depth0Filters;
 		}
 
 		/**
@@ -535,7 +532,7 @@ final class LmdbNativeFactorizedRows {
 					return null;
 				}
 				transferred = true;
-				return new KeysOnlyRootCursor(row, pattern.p, liveSlot, depth0Filters, probe, view, keys);
+				return new KeysOnlyRootCursor(row, pattern.p, liveSlot, probe, view, keys);
 			} finally {
 				if (!transferred) {
 					probe.close();
@@ -553,7 +550,6 @@ final class LmdbNativeFactorizedRows {
 		private final long previousLive;
 		/** The fixed predicate binding this cursor owns, or -1 if absent or already supplied by its caller. */
 		private final int predicateSlot;
-		private final NativeBooleanFilter[] filters;
 		private final NativeLmdbQuerySource.NativeProbe probe;
 		private final NativeLmdbQuerySource.NativeAdjacency view;
 		private final NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor keys;
@@ -562,12 +558,11 @@ final class LmdbNativeFactorizedRows {
 		private int index;
 		private boolean closed;
 
-		KeysOnlyRootCursor(RowState row, Term predicate, int liveSlot, NativeBooleanFilter[] filters,
-				NativeLmdbQuerySource.NativeProbe probe, NativeLmdbQuerySource.NativeAdjacency view,
+		KeysOnlyRootCursor(RowState row, Term predicate, int liveSlot, NativeLmdbQuerySource.NativeProbe probe,
+				NativeLmdbQuerySource.NativeAdjacency view,
 				NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor keys) {
 			this.row = row;
 			this.liveSlot = liveSlot;
-			this.filters = filters;
 			this.probe = probe;
 			this.view = view;
 			this.keys = keys;
@@ -580,20 +575,10 @@ final class LmdbNativeFactorizedRows {
 
 		@Override
 		public boolean next() throws IOException {
-			while (!closed) {
-				while (index < filled) {
-					row.replaceSlot(liveSlot, buffer[index++]);
-					boolean accepted = true;
-					for (NativeBooleanFilter filter : filters) {
-						if (!filter.accept(row)) {
-							accepted = false;
-							break;
-						}
-					}
-					if (accepted) {
-						return true;
-					}
-				}
+			if (closed) {
+				return false;
+			}
+			if (index == filled) {
 				filled = keys.fillKeys(buffer, 0, KEY_CHUNK);
 				index = 0;
 				if (filled == 0) {
@@ -601,7 +586,8 @@ final class LmdbNativeFactorizedRows {
 					return false;
 				}
 			}
-			return false;
+			row.replaceSlot(liveSlot, buffer[index++]);
+			return true;
 		}
 
 		@Override
@@ -635,15 +621,12 @@ final class LmdbNativeFactorizedRows {
 		final int flatCount;
 		/** Slots consumed at depths >= 1 (probe reads and cross-depth filter reads); keys-only-root liveness input. */
 		final long laterNeedsAfterRoot;
-		/** Union of the masks of filters assigned to depth 0. */
-		final long depth0FilterMask;
 
-		Split(long[] fresh, long[] reads, int flatCount, long laterNeedsAfterRoot, long depth0FilterMask) {
+		Split(long[] fresh, long[] reads, int flatCount, long laterNeedsAfterRoot) {
 			this.fresh = fresh;
 			this.reads = reads;
 			this.flatCount = flatCount;
 			this.laterNeedsAfterRoot = laterNeedsAfterRoot;
-			this.depth0FilterMask = depth0FilterMask;
 		}
 	}
 
@@ -702,13 +685,7 @@ final class LmdbNativeFactorizedRows {
 		if (flatCount == n) {
 			return null;
 		}
-		long depth0FilterMask = 0L;
-		for (int f = 0; f < filters.length; f++) {
-			if (filterDepth[f] == 0) {
-				depth0FilterMask |= filters[f].mask;
-			}
-		}
-		return new Split(fresh, reads, flatCount, laterNeeds[1], depth0FilterMask);
+		return new Split(fresh, reads, flatCount, laterNeeds[1]);
 	}
 
 	private static boolean lexicalTailEligible(SlotPlan plan) {
@@ -839,7 +816,8 @@ final class LmdbNativeFactorizedRows {
 				RowCursor keysRoot = keysOnlyRoot.open(row);
 				if (keysRoot != null) {
 					prefixStrategy = "keysOnlyRoot";
-					return flatCount == 1 ? keysRoot : plan.openChainFrom(derived, keysRoot, flatCount, row);
+					// The chain runs and closes depth-zero filters even when the root is the entire prefix.
+					return plan.openChainFrom(derived, keysRoot, flatCount, row);
 				}
 				// No key-enumerable non-empty-run view for this predicate side: the ordinary ladder stays exact.
 			}

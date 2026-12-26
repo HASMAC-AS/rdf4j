@@ -35,9 +35,9 @@ final class PatternPayloadProbe {
 	final PatternPlan pattern;
 	final NativeBooleanFilter filter;
 	final Term[] terms;
+	/** At least two SPO terms vary and the context has no slot, leaving at most one slot-bound constant. */
+	private final Term boundConstant;
 	final int[] varyingIdx;
-	/** Constants that also bind a slot. No stored row carries them, so the cursor binds them itself. */
-	private final Term[] boundConstants;
 	final boolean rejectNullContext;
 	final long[] batch = new long[FILL_ROWS * 4];
 
@@ -56,12 +56,13 @@ final class PatternPayloadProbe {
 	 */
 	boolean buildImmediately;
 
-	PatternPayloadProbe(PatternPlan pattern, NativeBooleanFilter filter, int[] varyingIdx) {
+	private PatternPayloadProbe(PatternPlan pattern, NativeBooleanFilter filter, Term[] terms, int[] varyingIdx,
+			Term boundConstant) {
 		this.pattern = pattern;
 		this.filter = filter;
-		this.terms = new Term[] { pattern.s, pattern.p, pattern.o, pattern.c };
+		this.terms = terms;
 		this.varyingIdx = varyingIdx;
-		this.boundConstants = Arrays.stream(terms).filter(term -> term.bindConstant).toArray(Term[]::new);
+		this.boundConstant = boundConstant;
 		this.rejectNullContext = pattern.rejectsNullContextAtBind();
 	}
 
@@ -97,16 +98,19 @@ final class PatternPayloadProbe {
 		}
 		Term[] terms = new Term[] { pattern.s, pattern.p, pattern.o };
 		int[] varying = new int[3];
+		Term boundConstant = null;
 		int n = 0;
 		for (int i = 0; i < terms.length; i++) {
 			if (!terms[i].isConstant() && terms[i].hasSlot()) {
 				varying[n++] = i;
+			} else if (terms[i].bindConstant) {
+				boundConstant = terms[i];
 			}
 		}
 		if (n <= 1) {
 			return null;
 		}
-		return new PatternPayloadProbe(pattern, filter, Arrays.copyOf(varying, n));
+		return new PatternPayloadProbe(pattern, filter, terms, Arrays.copyOf(varying, n), boundConstant);
 	}
 
 	RowCursor open(RowState row) throws IOException {
@@ -116,6 +120,14 @@ final class PatternPayloadProbe {
 		int boundIdx = boundIdx(row);
 		if (boundIdx < 0) {
 			return null;
+		}
+		// Every payload has the same constant. Check a prebinding once and preserve its original term id.
+		Term toBind = boundConstant;
+		if (toBind != null && row.slots[toBind.slot] != UNKNOWN) {
+			if (!toBind.agreesWithBoundSlot(row)) {
+				return new SingletonCursor();
+			}
+			toBind = null;
 		}
 		if (matches == null) {
 			probes++;
@@ -136,9 +148,9 @@ final class PatternPayloadProbe {
 		}
 		long key = terms[boundIdx].lookup(row.slots);
 		if (matches.rowsActive()) {
-			return new PayloadCursor(row, matches, matches.head(key), payloadSlots, boundConstants, filter);
+			return new PayloadCursor(row, matches, matches.head(key), payloadSlots, toBind, filter);
 		}
-		return matches.contains(key) ? null : PayloadCursor.miss(row);
+		return matches.contains(key) ? null : new SingletonCursor();
 	}
 
 	int boundIdx(RowState row) {
@@ -228,40 +240,43 @@ final class PayloadCursor implements RowCursor {
 	final RowState row;
 	final KeyedMatches payloads;
 	final int[] payloadSlots;
-	private final Term[] boundConstants;
+	private final Term toBind;
 	final NativeBooleanFilter filter;
 	int nextEntry;
 	int activeMark = -1;
 	boolean matched;
 	boolean nullEmitted;
 
-	PayloadCursor(RowState row, KeyedMatches payloads, int head, int[] payloadSlots, Term[] boundConstants,
+	PayloadCursor(RowState row, KeyedMatches payloads, int head, int[] payloadSlots, Term toBind,
 			NativeBooleanFilter filter) {
 		this.row = row;
 		this.payloads = payloads;
 		this.nextEntry = head;
 		this.payloadSlots = payloadSlots;
-		this.boundConstants = boundConstants;
+		this.toBind = toBind;
 		this.filter = filter;
-	}
-
-	static PayloadCursor miss(RowState row) {
-		return new PayloadCursor(row, null, 0, new int[0], new Term[0], null);
 	}
 
 	@Override
 	public boolean next() throws IOException {
 		release();
-		while (payloads != null && nextEntry != 0) {
+		while (nextEntry != 0) {
 			int entry = nextEntry;
 			nextEntry = payloads.next(entry);
 			int mark = row.mark();
-			if (bind(entry) && (filter == null || filter.accept(row))) {
-				activeMark = mark;
-				matched = true;
-				return true;
+			boolean accepted = false;
+			try {
+				accepted = bind(entry) && (filter == null || filter.accept(row));
+				if (accepted) {
+					activeMark = mark;
+					matched = true;
+					return true;
+				}
+			} finally {
+				if (!accepted) {
+					row.rollback(mark);
+				}
 			}
-			row.rollback(mark);
 		}
 		if (!matched && !nullEmitted) {
 			nullEmitted = true;
@@ -276,12 +291,7 @@ final class PayloadCursor implements RowCursor {
 				return false;
 			}
 		}
-		for (Term term : boundConstants) {
-			if (!row.bindOrCheckTerm(term.slot, term.constant)) {
-				return false;
-			}
-		}
-		return true;
+		return toBind == null || row.bind(toBind.slot, toBind.constant);
 	}
 
 	@Override

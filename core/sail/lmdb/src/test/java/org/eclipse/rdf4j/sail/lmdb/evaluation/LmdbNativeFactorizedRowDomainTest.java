@@ -15,8 +15,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -27,8 +29,10 @@ import java.util.Map;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 
 class LmdbNativeFactorizedRowDomainTest {
@@ -37,6 +41,8 @@ class LmdbNativeFactorizedRowDomainTest {
 	private final NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class);
 	private final PatternPlan pattern = new PatternPlan(Term.slot(0), Term.constantSlot(1, PREDICATE), Term.slot(2),
 			Term.unbound(), ContextConstraint.UNRESTRICTED, false, 2D);
+	private final PatternPlan tail = new PatternPlan(Term.slot(0), Term.constant(9L), Term.constant(10L),
+			Term.constant(0L), ContextConstraint.UNRESTRICTED, false, 1D);
 
 	private RowState row() {
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("s", 0, "p", 1, "o", 2), null);
@@ -54,9 +60,8 @@ class LmdbNativeFactorizedRowDomainTest {
 		FILTER_FAILURE
 	}
 
-	@ParameterizedTest
-	@EnumSource(Finish.class)
-	void keysOnlyRootPublishesItsDomainAndRestoresEntry(Finish finish) throws Exception {
+	@BeforeEach
+	void prepareKeysAndMatchingProbes() throws Exception {
 		NativeProbe probe = mock(NativeProbe.class);
 		NativeAdjacency view = mock(NativeAdjacency.class);
 		when(source.newProbe(any())).thenReturn(probe);
@@ -68,6 +73,59 @@ class LmdbNativeFactorizedRowDomainTest {
 		when(view.keyAt(1L)).thenReturn(12L);
 		when(view.keyAt(2L)).thenReturn(13L);
 		when(view.openKeyRunCursor()).thenCallRealMethod();
+		when(source.has(anyLong(), anyLong(), anyLong(), anyLong(), any(), any())).thenReturn(true);
+	}
+
+	private LmdbNativeFactorizedRows factorized(RowState row, NativeBooleanFilter filter, int flatCount) {
+		// The repeated subject keeps the middle pattern in the flat prefix. The final probe is an EXISTS tail.
+		PatternPlan middle = new PatternPlan(Term.slot(0), Term.constant(8L), Term.slot(0), Term.constant(0L),
+				ContextConstraint.UNRESTRICTED, false, 1D);
+		SlotPlan[] order = flatCount == 1 ? new SlotPlan[] { pattern, tail } : new SlotPlan[] { pattern, middle, tail };
+		MaskedFilter rootFilter = MultiJoinPlan.compiledFilter(filter, 3L, 0);
+		MultiJoinPlan plan = new MultiJoinPlan(order, new MaskedFilter[] { rootFilter });
+		var rows = LmdbNativeFactorizedRows.tryCreate(plan, plan.derivedPlan(row), row, row.boundMask(),
+				new int[] { 0, 1 }, true);
+		assertThat(rows).isNotNull();
+		assertThat(rows.flatCount).isEqualTo(flatCount);
+		assertThat(rows.keysOnlyRoot).isNotNull();
+		return rows;
+	}
+
+	@Test
+	void rootFilterReadingTheObjectRequiresAnEdgeScan() {
+		RowState row = row();
+		MaskedFilter filter = MultiJoinPlan.compiledFilter(current -> current.id(2) == 11L, 1L << 2, 0);
+		MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[] { pattern, tail }, new MaskedFilter[] { filter });
+		var rows = LmdbNativeFactorizedRows.tryCreate(plan, plan.derivedPlan(row), row, row.boundMask(),
+				new int[] { 0, 1 }, true);
+		assertThat(rows).isNotNull();
+		assertThat(rows.keysOnlyRoot).isNull();
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "1, true", "1, false", "2, true", "2, false" })
+	void rootFilterRunsOncePerKeyAndClosesOnce(int flatCount, boolean earlyClose) throws Exception {
+		RowState row = row();
+		NativeBooleanFilter filter = mock(NativeBooleanFilter.class);
+		when(filter.accept(row)).thenAnswer(invocation -> row.id(0) != 11L);
+		var rows = factorized(row, filter, flatCount);
+		try (RowCursor cursor = rows.open(row)) {
+			assertThat(rows.prefixStrategy).isEqualTo("keysOnlyRoot");
+			assertThat(cursor.next()).isTrue();
+			assertThat(row.id(0)).isEqualTo(12L);
+			if (!earlyClose) {
+				assertThat(cursor.next()).isTrue();
+				assertThat(row.id(0)).isEqualTo(13L);
+				assertThat(cursor.next()).isFalse();
+			}
+		}
+		verify(filter, times(earlyClose ? 2 : 3)).accept(row);
+		verify(filter).close();
+	}
+
+	@ParameterizedTest
+	@EnumSource(Finish.class)
+	void keysOnlyRootPublishesItsDomainAndRestoresEntry(Finish finish) throws Exception {
 		for (boolean prebound : List.of(false, true)) {
 			RowState row = row();
 			if (prebound) {
@@ -88,9 +146,7 @@ class LmdbNativeFactorizedRowDomainTest {
 				}
 				return current.id(0) != 11L;
 			};
-			var root = new LmdbNativeFactorizedRows.KeysOnlyRoot(pattern, true, 0,
-					new NativeBooleanFilter[] { filter });
-			try (RowCursor cursor = root.open(row)) {
+			try (RowCursor cursor = factorized(row, filter, 1).open(row)) {
 				assertThat(row.boundMask()).isEqualTo(2L);
 				assertThat(row.view.size()).isOne();
 				assertThat(row.id(1)).isEqualTo(PREDICATE);
@@ -119,8 +175,7 @@ class LmdbNativeFactorizedRowDomainTest {
 	void conflictingPredicateDoesNotOpenAProbeOrChangeTheRow() throws Exception {
 		RowState row = row();
 		row.bind(1, 99L);
-		var root = new LmdbNativeFactorizedRows.KeysOnlyRoot(pattern, true, 0, new NativeBooleanFilter[0]);
-		try (RowCursor cursor = root.open(row)) {
+		try (RowCursor cursor = factorized(row, current -> true, 1).open(row)) {
 			assertThat(cursor.next()).isFalse();
 		}
 		verify(source, never()).newProbe(any());
