@@ -12,8 +12,19 @@
 package org.eclipse.rdf4j.sail.memory;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 
+import java.util.List;
+
+import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.TripleTerm;
+import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.parser.sparql.SPARQLParser;
+import org.eclipse.rdf4j.repository.evaluation.RepositoryTripleSource;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -41,6 +52,62 @@ class TripleTermFilterBindingTest {
 					assertThat(row.getValue("c").stringValue()).isEqualTo("http://example.org/s1");
 				});
 			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@ParameterizedTest(name = "nativeSupport={0}")
+	@ValueSource(booleans = { false, true })
+	void filteredRepeatedComponentsRetainTheExactBag(boolean nativeSupport) {
+		var repository = new SailRepository(new MemoryStore());
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			String ns = "http://example.org/";
+			IRI a = vf.createIRI(ns, "a");
+			IRI p = vf.createIRI(ns, "p");
+			IRI b = vf.createIRI(ns, "b");
+			IRI says = vf.createIRI(ns, "says");
+			var terms = List.of(vf.createTripleTerm(a, p, a), vf.createTripleTerm(a, p, b),
+					vf.createTripleTerm(a, b, a));
+			for (int i = 0; i < terms.size(); i++) {
+				TripleTerm term = terms.get(i);
+				IRI claim = vf.createIRI(ns, "claim" + i);
+				if (nativeSupport) {
+					connection.add(claim, says, term);
+				} else {
+					var form = vf.createBNode();
+					connection.add(claim, says, form);
+					connection.add(form, RDF.TYPE, RDF.PROPOSITION_FORM);
+					connection.add(form, RDF.PROPOSITION_FORM_SUBJECT, term.getSubject());
+					connection.add(form, RDF.PROPOSITION_FORM_PREDICATE, term.getPredicate());
+					connection.add(form, RDF.PROPOSITION_FORM_OBJECT, term.getObject());
+				}
+			}
+			String query = PREFIX + """
+					SELECT ?claim ?x ?p WHERE {
+						?claim :says <<( ?x ?p ?x )>> . FILTER(?p = :p) VALUES ?d { 1 1 }
+					}
+					""";
+			List<BindingSet> result;
+			if (nativeSupport) {
+				try (var rows = connection.prepareTupleQuery(query).evaluate()) {
+					result = rows.stream().toList();
+				}
+			} else {
+				var source = new RepositoryTripleSource(connection);
+				var strategy = new DefaultEvaluationStrategy(source, null);
+				var expression = new SPARQLParser().parseQuery(query, null).getTupleExpr();
+				var input = EmptyBindingSet.getInstance();
+				var optimized = strategy.optimize(expression, new EvaluationStatistics(), input);
+				try (var rows = strategy.precompile(optimized).evaluate(input)) {
+					result = rows.stream().toList();
+				}
+			}
+			var match = tuple(vf.createIRI(ns, "claim0"), a, p);
+			assertThat(result)
+					.extracting(row -> row.getValue("claim"), row -> row.getValue("x"), row -> row.getValue("p"))
+					.containsExactly(match, match);
 		} finally {
 			repository.shutDown();
 		}

@@ -122,27 +122,27 @@ public class EncodedTripleTermQueryEvaluationStep implements QueryEvaluationStep
 				return null;
 			}
 
-			//
-			private boolean matchValue(Resource theNode, Value value, Var var, MutableBindingSet result,
+			private boolean matchValue(Resource theNode, Value boundValue, Var var, MutableBindingSet result,
 					IRI predicate) {
+				// The variable may have got its value from an earlier component of this triple term.
+				Value value = boundValue == null ? result.getValue(var.getName()) : boundValue;
 				try (CloseableIteration<? extends Statement> valueIter = tripleSource
 						.getStatements(theNode, predicate, null)) {
 
 					while (valueIter.hasNext()) {
 						Statement valueStatement = valueIter.next();
-						if (theNode.equals(valueStatement.getSubject())) {
-							if (value == null || value.equals(valueStatement.getObject())) {
-								if (value == null) {
-									result.addBinding(var.getName(), valueStatement.getObject());
-								}
-								return true;
+						Value candidate = valueStatement.getObject();
+						if (theNode.equals(valueStatement.getSubject()) && (value == null || value.equals(candidate))) {
+							if (value == null) {
+								result.addBinding(var.getName(), candidate);
 							}
+							return true;
 						}
 					}
 					return false;
 				}
 			}
-//
 		};
-	} // else standard reification iteration
+	}
+
 }

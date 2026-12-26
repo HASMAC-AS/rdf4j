@@ -19,7 +19,11 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet.IndexedLayout;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionFrame;
 
@@ -31,12 +35,14 @@ final class TripleTermBindings {
 	private record Fixed(String name, Value value, Consumer<MutableBindingSet> add) {
 	}
 
-	private static final TripleTermBindings NONE = new TripleTermBindings(new Fixed[0]);
-	private static final TripleTermBindings CONFLICT = new TripleTermBindings(new Fixed[0]);
+	private static final TripleTermBindings NONE = new TripleTermBindings(new Fixed[0], null);
+	private static final TripleTermBindings CONFLICT = new TripleTermBindings(new Fixed[0], null);
 	private final Fixed[] fixed;
+	private final Function<ArrayBindingSet, BindingSet> align;
 
-	private TripleTermBindings(Fixed[] fixed) {
+	private TripleTermBindings(Fixed[] fixed, Function<ArrayBindingSet, BindingSet> align) {
 		this.fixed = fixed;
+		this.align = align;
 	}
 
 	static TripleTermBindings prepare(QueryEvaluationContext context, TripleSource source, Var... variables) {
@@ -63,7 +69,27 @@ final class TripleTermBindings {
 			}
 			fixed[count++] = new Fixed(name, value, prepareAdd(context, name, value, capturer));
 		}
-		return count == 0 ? NONE : new TripleTermBindings(count == fixed.length ? fixed : Arrays.copyOf(fixed, count));
+		if (count == 0) {
+			return NONE;
+		}
+		return new TripleTermBindings(count == fixed.length ? fixed : Arrays.copyOf(fixed, count),
+				prepareAlignment(context));
+	}
+
+	private static Function<ArrayBindingSet, BindingSet> prepareAlignment(QueryEvaluationContext context) {
+		IndexedLayout layout = context.indexedBindingLayout();
+		if (layout != null) {
+			return layout::alignInput;
+		}
+		// A custom context may use array rows without allowing indexed evaluation. Inspect its template only
+		// if a real array input arrives, not while preparing a query or when the input is a map.
+		var fallback = Suppliers.memoize(() -> context.createBindingSet() instanceof ArrayBindingSet template
+				? new IndexedLayout(template)
+				: null);
+		return array -> {
+			IndexedLayout target = fallback.get();
+			return target == null ? array : target.alignInput(array);
+		};
 	}
 
 	private static Consumer<MutableBindingSet> prepareAdd(QueryEvaluationContext context, String name, Value value,
@@ -98,6 +124,25 @@ final class TripleTermBindings {
 					return null;
 				}
 			}
+		}
+		// A context may copy arrays positionally. Filtering on that early copy must use the incoming column names.
+		if (input instanceof ArrayBindingSet array) {
+			input = align.apply(array);
+		} else if (input instanceof QueryBindingSet && input.getClass() != QueryBindingSet.class) {
+			// QueryBindingSet's optimized map-to-map copy would bypass a subclass's logical binding view.
+			QueryBindingSet named = new QueryBindingSet(input.size());
+			for (var binding : input) {
+				if (binding != null) {
+					named.setBinding(binding);
+				}
+			}
+			for (String name : input.getBindingNames()) {
+				if (!named.hasBinding(name) && input.hasBinding(name)) {
+					named.setBinding(name, input.getValue(name));
+				}
+			}
+			named.setGraphFrameBindings(GraphFrameBindings.from(input));
+			input = named;
 		}
 		if (missing == 0) {
 			return input;
