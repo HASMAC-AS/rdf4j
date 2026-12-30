@@ -79,19 +79,14 @@ final class Format2Conversion {
 	/** Completes or discards a conversion that was interrupted. Must run before the store's metadata is read. */
 	void recover() throws IOException {
 		if (Files.exists(build, LinkOption.NOFOLLOW_LINKS)) {
+			if (!Files.isDirectory(build, LinkOption.NOFOLLOW_LINKS)) {
+				throw new IOException("Expected an LMDB conversion directory at " + build);
+			}
 			StoreProperties properties = new StoreProperties(directory.toFile());
 			properties.load();
 			if (Integer.toString(LmdbStoreFormat.CURRENT_VERSION).equals(properties.getVersion())) {
 				retireOldFiles();
 			} else {
-				// A crash before the atomic backup rename can leave a partial copy. Remove it before
-				// discarding the build, while we still know that this was an uncommitted conversion.
-				Path partial = backup.resolve(TEMPORARY_PROPERTIES);
-				if (Files.isDirectory(backup, LinkOption.NOFOLLOW_LINKS)
-						&& Files.isRegularFile(partial, LinkOption.NOFOLLOW_LINKS)) {
-					Files.delete(partial);
-					StoreProperties.forceParentDirectory(partial.getParent());
-				}
 				LmdbInitialRunImport.deleteTree(build);
 			}
 		}
@@ -128,6 +123,9 @@ final class Format2Conversion {
 	private void requireNoOtherBackup() throws IOException {
 		if (!Files.exists(backup, LinkOption.NOFOLLOW_LINKS)) {
 			return;
+		}
+		if (!Files.isDirectory(backup, LinkOption.NOFOLLOW_LINKS)) {
+			throw new IOException("Expected an LMDB backup directory at " + backup);
 		}
 		try (DirectoryStream<Path> entries = Files.newDirectoryStream(backup)) {
 			for (Path entry : entries) {
@@ -254,6 +252,8 @@ final class Format2Conversion {
 	/** Makes the new store the valid one. From here on older releases reject the directory. */
 	void commit() throws IOException {
 		Path current = directory.resolve(StoreProperties.FILE_NAME);
+		// Persist the build name before publishing either properties file.
+		StoreProperties.forceParentDirectory(directory);
 		Files.createDirectories(backup);
 		if (Files.exists(current)) {
 			replace(current, backup.resolve(StoreProperties.FILE_NAME));
@@ -263,12 +263,15 @@ final class Format2Conversion {
 	}
 
 	/** Copies a file so that the target is always either the complete old or the complete new one. */
-	private static void replace(Path source, Path target) throws IOException {
-		Path temporary = target.resolveSibling(TEMPORARY_PROPERTIES);
+	private void replace(Path source, Path target) throws IOException {
+		// Stage only in the disposable build. Recovery must never infer ownership of a file in the backup
+		// or the live store from its name. Only complete properties files cross the directory boundary.
+		Path temporary = build.resolve(TEMPORARY_PROPERTIES);
 		Files.copy(source, temporary, StandardCopyOption.REPLACE_EXISTING);
 		forceFile(temporary);
 		Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
 		StoreProperties.forceParentDirectory(target.getParent());
+		StoreProperties.forceParentDirectory(build);
 	}
 
 	/** While the build directory has its first name, store files in the data directory belong to the old store. */

@@ -163,9 +163,16 @@ class LmdbFormat2ConversionTest {
 	@Test
 	void retriesInterruptedBackupCopy() throws Exception {
 		Path directory = aliasStore("v2-610-language-aliases.zip");
-		build(new Format2Conversion(directory), directory);
-		Path backup = Files.createDirectories(directory.resolve(BACKUP));
-		Path partial = Files.writeString(backup.resolve("store.properties.conversion.tmp"), "vers");
+		Format2Conversion conversion = new Format2Conversion(directory);
+		build(conversion, directory);
+		// Block the backup rename after copying and forcing the temporary file.
+		Path blocker = Files.createDirectories(directory.resolve(BACKUP).resolve("store.properties"));
+		assertThatThrownBy(conversion::commit).isInstanceOf(java.io.IOException.class);
+		Path partial = directory.resolve(Format2Conversion.BUILD_DIRECTORY_NAME)
+				.resolve("store.properties.conversion.tmp");
+		assertThat(partial).isRegularFile();
+		assertThat(directory.resolve(BACKUP).resolve("store.properties.conversion.tmp")).doesNotExist();
+		Files.delete(blocker);
 
 		assertConverted(directory);
 		assertThat(partial).doesNotExist();
@@ -179,6 +186,33 @@ class LmdbFormat2ConversionTest {
 
 		assertThatThrownBy(() -> open(directory)).rootCause().hasMessageContaining(BACKUP);
 		assertThat(Files.readString(other)).isEqualTo("unrelated");
+		assertThat(version(directory)).isEqualTo("2");
+	}
+
+	@Test
+	void mixedBackupIsUntouchedWithAnInterruptedBuild() throws Exception {
+		Path directory = aliasStore("v2-610-language-aliases.zip");
+		build(new Format2Conversion(directory), directory);
+		Path backup = Files.createDirectories(directory.resolve(BACKUP));
+		Files.createDirectory(backup.resolve("values"));
+		Path other = Files.writeString(backup.resolve("store.properties.conversion.tmp"), "not ours");
+
+		assertThatThrownBy(() -> open(directory)).rootCause().hasMessageContaining(BACKUP);
+		assertThat(Files.readString(other)).isEqualTo("not ours");
+		assertThat(backup.resolve("values")).isDirectory();
+		assertThat(version(directory)).isEqualTo("2");
+	}
+
+	@Test
+	void staleBuildFileDoesNotAuthorizeBackupCleanup() throws Exception {
+		Path directory = aliasStore("v2-610-language-aliases.zip");
+		Path stale = Files.writeString(directory.resolve(Format2Conversion.BUILD_DIRECTORY_NAME), "foreign");
+		Path backup = Files.createDirectories(directory.resolve(BACKUP));
+		Path other = Files.writeString(backup.resolve("store.properties.conversion.tmp"), "keep");
+
+		assertThatThrownBy(() -> open(directory));
+		assertThat(Files.readString(other)).isEqualTo("keep");
+		assertThat(Files.readString(stale)).isEqualTo("foreign");
 		assertThat(version(directory)).isEqualTo("2");
 	}
 
