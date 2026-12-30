@@ -602,6 +602,77 @@ class ValueStoreAsyncCleanupTest {
 	}
 
 	/** A lazy value like those of the statements that a query returns. */
+	@Test
+	void scopedRetiredLookupKeepsItsTextAfterActualReuse(@TempDir Path directory) throws Exception {
+		try (ClosingValueStore values = new ClosingValueStore(directory, config(true))) {
+			long id = retire(values);
+			LmdbValue held = read(values, id);
+			values.reclaimPersistedUnusedIdsBatch(16);
+			long next = store(values, VF.createLiteral("new owner"));
+			assertEquals(id, next);
+			assertEquals("new owner", values.getValue(id).stringValue());
+			assertEquals("original owner", held.stringValue());
+		}
+	}
+
+	@Test
+	void eagerRetiredLookupDoesNotAuthorizeWriterShortcut(@TempDir Path directory) throws Exception {
+		try (ClosingValueStore values = new ClosingValueStore(directory, config(true))) {
+			long id = retire(values);
+			LmdbValue held = values.getValue(id);
+			assertEquals("original owner", held.stringValue());
+			long written = store(values, held);
+			assertEquals(written, values.getId(VF.createLiteral("original owner")));
+		}
+	}
+
+	@Test
+	void lookupOfAlreadyFreeIdCannotAcquireItsNextOwner(@TempDir Path directory) throws Exception {
+		try (ClosingValueStore values = new ClosingValueStore(directory, config(true))) {
+			long id = retire(values);
+			assertEquals(1, values.reclaimPersistedUnusedIdsBatch(16));
+			assertNull(values.getValue(id));
+			LmdbValue held = values.getLazyValue(id);
+			long next = store(values, VF.createLiteral("new owner"));
+			assertEquals(id, next);
+			assertEquals("new owner", values.getValue(id).stringValue());
+			assertNull(held);
+		}
+	}
+
+	@Test
+	void retiredNestedTermRemainsReadableAfterComponentReuse(@TempDir Path directory) throws Exception {
+		try (ClosingValueStore values = new ClosingValueStore(directory, config(true))) {
+			IRI subject = VF.createIRI("urn:old:s");
+			IRI predicate = VF.createIRI("urn:old:p");
+			Value child = VF.createLiteral("old payload");
+			Value term = VF.createTripleTerm(subject, predicate, VF.createTripleTerm(subject, predicate, child));
+			long id = store(values, term);
+			long childId = values.getId(child);
+			values.startTransaction(true);
+			Set<Long> ids = Set.of(id);
+			while (!ids.isEmpty()) {
+				Set<Long> next = new HashSet<>();
+				values.gcIds(ids, next);
+				ids = next;
+			}
+			values.commit();
+			LmdbValue held = read(values, id);
+			assertTrue(values.reclaimPersistedUnusedIdsBatch(64) > 0);
+			assertEquals(childId, store(values, VF.createLiteral("new payload")));
+			assertEquals(term, held);
+		}
+	}
+
+	private static long retire(ValueStore values) throws IOException {
+		long id = store(values, VF.createLiteral("original owner"));
+		values.startTransaction(true);
+		values.gcIds(Set.of(id), new HashSet<>());
+		values.commit();
+		assertEquals(LmdbValue.UNKNOWN_ID, values.getId(VF.createLiteral("original owner")));
+		return id;
+	}
+
 	private static LmdbValue read(ValueStore values, long id) throws IOException {
 		try (ValueResolutionScope scope = values.openValueResolutionScope();
 				SailClosable activation = scope.activate()) {

@@ -188,6 +188,65 @@ class LmdbAsyncValueCleanupProtectionTest {
 	}
 
 	/** Collects garbage only if the cleanup does not advance without it, because this also stops the worker. */
+	@ParameterizedTest
+	@ValueSource(ints = { 1, 1024 })
+	void repeatedDeleteAndReinsertPreserveExactStatements(int count, @TempDir File directory) throws Exception {
+		var factory = SimpleValueFactory.getInstance();
+		var config = new LmdbStoreConfig().setAsyncValueCleanup(true).setAsyncValueCleanupBatchSize(32);
+		var store = new LmdbStore(directory, config);
+		store.init();
+		try {
+			LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
+			try (SailConnection writer = store.getConnection(); SailConnection other = store.getConnection()) {
+				for (int round = 0; round < 4; round++) {
+					SailConnection target = round % 2 == 0 ? writer : other;
+					target.begin();
+					for (int i = 0; i < count; i++) {
+						target.addStatement(factory.createIRI("urn:s:" + i), predicate("repeated"),
+								factory.createLiteral("same " + i));
+					}
+					target.commit();
+					target.begin();
+					target.removeStatements(null, predicate("repeated"), null);
+					target.rollback();
+					assertRepeatedStatements(writer, count);
+					if (round != 3) {
+						target.begin();
+						target.removeStatements(null, predicate("repeated"), null);
+						target.commit();
+						assertEquals(0, writer.size());
+					}
+				}
+			}
+		} finally {
+			store.shutDown();
+		}
+
+		store = new LmdbStore(directory, config);
+		store.init();
+		try (SailConnection writer = store.getConnection()) {
+			assertRepeatedStatements(writer, count);
+			writer.begin();
+			for (int i = 0; i < count; i++) {
+				writer.removeStatements(factory.createIRI("urn:s:" + i), predicate("repeated"),
+						factory.createLiteral("same " + i));
+			}
+			writer.commit();
+			assertEquals(0, writer.size());
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	private static void assertRepeatedStatements(SailConnection reader, int count) {
+		var factory = SimpleValueFactory.getInstance();
+		assertEquals(count, reader.size());
+		for (int i = 0; i < count; i++) {
+			assertTrue(reader.hasStatement(factory.createIRI("urn:s:" + i), predicate("repeated"),
+					factory.createLiteral("same " + i), false));
+		}
+	}
+
 	private static void awaitCleanupStep(ValueStore values) throws Exception {
 		long unused = entries(values, "unused_ids");
 		long free = freeIds(values);
